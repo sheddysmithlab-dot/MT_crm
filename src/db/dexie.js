@@ -2,7 +2,7 @@ import Dexie from 'dexie';
 
 // Database name and version must match the existing IndexedDB setup
 const DB_NAME = 'malwa_crm_db';
-const DB_VERSION = 17; // v17: Added purchase_challan_items and sell_challan_items stores
+const DB_VERSION = 22; // v22: bug_reports
 
 /**
  * Dexie wrapper for malwa_crm_db
@@ -138,6 +138,68 @@ class MalwaCRMDatabase extends Dexie {
         console.log('Meta table empty or not found during migration');
       });
     });
+
+    // v18 — O&M / Work Orders / Incentive (MySQL crm_* mirrored)
+    this.version(18).stores({
+      work_orders: 'id, work_order_no, jobsheet_id, vehicle_no, date, year, month, week_of_year, status, assignedManagerName, [year+month], [year+week_of_year], created_at',
+      work_order_items: 'id, work_order_id, assigned_to, work_order_type, [work_order_id+sort_order]',
+      om_recent_jobs: 'id, work_order_id, stage, status, date, year, month, week_of_year, vehicle_no, assignedManagerName, source_store, source_id, [year+month], [year+week_of_year], created_at',
+      incentive_reports: 'id, report_no, year, month, week_of_year, assignedManagerName, status, [year+month], created_at',
+      incentive_report_lines: 'id, report_id, vehicle_no, assignedManagerName, source_id, [report_id+line_no]',
+    });
+
+    // v19 — unique &code blocked labour/vendor/supplier mirror when many rows share blank/duplicate codes
+    this.version(19).stores({
+      vendors: 'id, code, name, serviceType, status, created_at, updated_at',
+      labour: 'id, code, technicianId, employeeId, vendorId, status, created_at, updated_at',
+      suppliers: 'id, code, name, gstin, status, created_at, updated_at',
+    });
+
+    // v20 — key/value app settings (MySQL crm_settings), e.g. GST opening balance
+    this.version(20).stores({
+      settings: 'id, key, category, updated_at',
+    });
+
+    // v21 — Approvals mailbox (any branch/role → Master Admin)
+    this.version(21).stores({
+      approval_requests:
+        'id, status, request_type, requester_id, branch_id, branch_name, priority, read_by_admin, created_at, [status+created_at], [requester_id+status]',
+    });
+    this.version(21).upgrade(() => {
+      console.log('Dexie migration: Upgrading to version 21 (approval_requests)');
+    });
+
+    // v22 — header bug reports (screenshot + details)
+    this.version(22).stores({
+      bug_reports: 'id, status, reporter_id, page_path, created_at, [status+created_at]',
+    });
+    this.version(22).upgrade(() => {
+      console.log('Dexie migration: Upgrading to version 22 (bug_reports)');
+    });
+
+    // v23 — incentive report side tables (month updates + party dues)
+    this.version(23).stores({
+      incentive_report_updates: 'id, report_id, change_type, event_date, vehicle_no, party_name, assignedManagerName, source_id, [report_id+line_no]',
+      incentive_report_party_dues: 'id, report_id, party_name, phone, assignedManagerName, [report_id+line_no]',
+    });
+    this.version(23).upgrade(() => {
+      console.log('Dexie migration: Upgrading to version 23 (incentive side tables)');
+    });
+
+    // v24 — Job Sheet Material Planning (isolated checklist)
+    this.version(24).stores({
+      material_plans: 'id, plan_no, jobsheet_id, vehicle_no, date, created_at',
+    });
+    this.version(24).upgrade(() => {
+      console.log('Dexie migration: Upgrading to version 24 (material_plans)');
+    });
+
+    this.version(25).stores({
+      account_period_locks: 'id, party_type, party_id, period, status',
+    });
+    this.version(25).upgrade(() => {
+      console.log('Dexie migration: Upgrading to version 25 (account_period_locks)');
+    });
     
     // Define table references for TypeScript-like autocomplete
     /** @type {Dexie.Table} */
@@ -271,6 +333,10 @@ class MalwaCRMDatabase extends Dexie {
     /** @type {Dexie.Table} */
     this.daily_tasks;
     /** @type {Dexie.Table} */
+    this.approval_requests;
+    /** @type {Dexie.Table} */
+    this.bug_reports;
+    /** @type {Dexie.Table} */
     this.offline_operations;
     /** @type {Dexie.Table} */
     this.meta;
@@ -380,7 +446,10 @@ db.on('ready', () => {
     'journal_entries', 'journal_lines',
     // Jobs workflow
     'jobs', 'inspections', 'estimates', 'estimate_items',
-    'jobsheets', 'jobsheet_items',
+    'jobsheets', 'jobsheet_items', 'material_plans',
+    'work_orders', 'work_order_items', 'om_recent_jobs',
+    'incentive_reports', 'incentive_report_lines',
+    'incentive_report_updates', 'incentive_report_party_dues',
     // Challans
     'challans', 'challan', 'challan_items',
     'sell_challans', 'sellchallan', 'sell_challan_items',
@@ -482,6 +551,7 @@ const JSON_FIELD_MAP = {
   inspections:       ['items', 'findings', 'images'],
   estimates:         ['items'],
   jobsheets:         ['items'],
+  material_plans:    ['plan_lines', 'data_json'],
   challans:          ['items'],
   challan:           ['items'],
   sell_challans:     ['items'],

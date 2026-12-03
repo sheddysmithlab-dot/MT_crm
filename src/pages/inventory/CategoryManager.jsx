@@ -154,7 +154,7 @@ const CategoryManager = () => {
     }
   };
 
-  if (loading) {
+  if (loading && !categories.length) {
     return (
       <Card>
         <div className="flex items-center justify-center py-4">

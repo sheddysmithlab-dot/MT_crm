@@ -27,7 +27,8 @@ export CORS_ORIGINS="https://crm.malwatrolley.com,http://200.97.171.119:8015"
 export SEED_ADMIN_EMAIL="admin@malwatrolley.com"
 export SEED_ADMIN_PASSWORD="Malwa#8224"
 export MTCRM_API_PORT=8015
-export FORCE_DOCKER_MYSQL=1
+# Hostinger MySQL is source of truth for users/CRM data
+export FORCE_DOCKER_MYSQL=0
 
 echo "=== docker compose up mt-crm ==="
 docker compose -p mt-crm up -d --build
@@ -40,6 +41,10 @@ for i in $(seq 1 40); do
     echo
     curl -fsS "http://127.0.0.1:8015/api/health" || true
     echo
+    echo "=== MCP (Gemini) ==="
+    curl -fsS "http://127.0.0.1:8015/mcp-health" || true
+    echo
+    echo "Gemini Connector URL: https://crmws.malwatrolley.com/mcp"
     break
   fi
   echo "wait $i ..."

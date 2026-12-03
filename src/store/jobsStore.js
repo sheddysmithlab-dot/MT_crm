@@ -15,8 +15,6 @@ import {
   calculateCurrentStock,
   validateStockAvailability
 } from '@/utils/jobModuleHelpers';
-import { apiListOrLocal } from '@/utils/apiEntityStore';
-
 const useJobsStore = create(
   persist(
     (set, get) => ({
@@ -26,9 +24,9 @@ const useJobsStore = create(
 
       // Load jobs from database
       loadJobs: async () => {
-        set({ loading: true, error: null });
+        set((s) => ({ loading: !Object.keys(s.jobs || {}).length, error: null }));
         try {
-          const jobsArray = await apiListOrLocal('jobs', () => dbOperations.getAll('jobs'));
+          const jobsArray = await dbOperations.getAll('jobs');
           const jobsMap = {};
           (jobsArray || []).forEach(job => {
             jobsMap[job.id] = job;
@@ -69,7 +67,13 @@ const useJobsStore = create(
             syncStatus: 'pending'
           };
           
-          await dbOperations.insert('jobs', newJob);
+          try {
+            await dbOperations.insert('jobs', newJob);
+          } catch (dbErr) {
+            // Web/MySQL may fail — keep local session shell so flow still works
+            console.warn('jobs insert failed, using local session job:', dbErr?.message || dbErr);
+            newJob._localSession = true;
+          }
           
           set(state => ({
             jobs: { ...state.jobs, [jobId]: newJob },
@@ -82,6 +86,32 @@ const useJobsStore = create(
           set({ error: error.message, loading: false });
           throw error;
         }
+      },
+
+      /** Always have one in-memory job so Inspection→Invoice UI mounts */
+      ensureSessionJob: async () => {
+        const current = get().jobs || {};
+        if (Object.keys(current).length > 0) {
+          return Object.values(current)[0];
+        }
+        const jobId = uuidv4();
+        const newJob = {
+          id: jobId,
+          vehicleNumber: '',
+          customerName: '',
+          phoneNumber: '',
+          description: '',
+          status: 'Inspection',
+          createdAt: new Date().toISOString(),
+          syncStatus: 'local',
+          _localSession: true,
+        };
+        set((state) => ({
+          jobs: { ...state.jobs, [jobId]: newJob },
+        }));
+        // Best-effort MySQL (don't block UI)
+        dbOperations.insert('jobs', newJob).catch(() => {});
+        return newJob;
       },
       
       updateJobDetails: async (jobId, details) => {
@@ -316,17 +346,13 @@ const useJobsStore = create(
 );
 
 export const initializeDefaultJob = async () => {
-  const { jobs, createNewJob, loadJobs } = useJobsStore.getState();
-  
-  // Load jobs from database first
-  await loadJobs();
-  
-  const updatedJobs = useJobsStore.getState().jobs;
-  if (Object.keys(updatedJobs).length === 0) {
-    console.log("No existing jobs found in database.");
-    // Jobs will be created when user manually adds them
-    // No default/demo jobs are created automatically
+  const { loadJobs, ensureSessionJob } = useJobsStore.getState();
+  try {
+    await loadJobs();
+  } catch (e) {
+    console.warn('loadJobs failed', e);
   }
+  await ensureSessionJob();
 };
 
 export default useJobsStore;

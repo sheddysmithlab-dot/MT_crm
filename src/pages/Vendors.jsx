@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import TabbedPage from '@/components/TabbedPage';
 import VendorDetailsTab from './vendors/VendorDetailsTab';
 import VendorLedgerTab from './vendors/VendorLedgerTab';
+import { createWhatsAppDataTab } from './whatsapp/WhatsAppDataTab';
 import useVendorStore from '@/store/vendorStore';
 import Button from '@/components/ui/Button';
 import Modal from '@/components/ui/Modal';
@@ -215,9 +216,12 @@ const VendorForm = ({ vendor, onSave, onCancel }) => {
   );
 };
 
+const VendorsWhatsAppDataTab = createWhatsAppDataTab('Vendors', 'Vendors');
+
 const tabs = [
   { id: 'details', label: 'Vendor Details', component: VendorDetailsTab },
   { id: 'ledger', label: 'Vendor Ledger', component: VendorLedgerTab },
+  { id: 'whatsapp-data', label: 'Source Data', component: VendorsWhatsAppDataTab },
 ];
 
 const Vendors = () => {

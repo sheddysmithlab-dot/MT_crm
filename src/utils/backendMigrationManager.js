@@ -5,6 +5,7 @@
 
 import { desktopSyncHandler } from './desktopSyncHandler.js';
 import pathConfig from './pathConfig.js';
+import { LEGACY_C_DRIVE_SYNC_ENABLED } from '@/utils/disableLegacyCDriveSync';
 
 class BackendMigrationManager {
   constructor() {
@@ -24,7 +25,7 @@ class BackendMigrationManager {
   async initialize() {
     // Web / browser: skip legacy C:/malwa-crm file migration entirely
     const isElectron = typeof window !== 'undefined' && !!window.electron?.isElectron;
-    if (!isElectron) {
+    if (!LEGACY_C_DRIVE_SYNC_ENABLED || !isElectron) {
       this.isInitialized = true;
       return { success: true, message: 'Skipped — web API mode (no C:/malwa-crm)' };
     }
@@ -300,7 +301,7 @@ class BackendMigrationManager {
 export const backendMigrationManager = new BackendMigrationManager();
 
 // Electron desktop only — web never auto-runs C:/malwa-crm migration
-if (typeof window !== 'undefined' && window.electron?.isElectron) {
+if (LEGACY_C_DRIVE_SYNC_ENABLED && typeof window !== 'undefined' && window.electron?.isElectron) {
   const boot = async () => {
     try {
       await backendMigrationManager.initialize();

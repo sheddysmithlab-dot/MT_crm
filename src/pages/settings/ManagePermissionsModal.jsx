@@ -1,115 +1,365 @@
-import { useState, useEffect } from 'react';
-import { Shield, Users, Lock, Unlock, Save, Plus, Trash2, Edit2, Check, X, Eye, FileText, Package, Building2, Wrench, UserCog, DollarSign, BarChart3, Settings2, CheckCircle2, XCircle, AlertCircle } from 'lucide-react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import {
+  Shield,
+  Plus,
+  Trash2,
+  Edit2,
+  Check,
+  X,
+  CheckCircle2,
+  XCircle,
+  Save,
+  RotateCcw,
+  Lock,
+  Search,
+  Copy,
+  LayoutGrid,
+  Sparkles,
+} from 'lucide-react';
 import Modal from '@/components/ui/Modal';
 import Button from '@/components/ui/Button';
-import Card from '@/components/ui/Card';
 import { toast } from 'sonner';
 import { dbOperations } from '@/lib/db';
 import { useAuthStore } from '@/store/authManagementStore';
+import {
+  loadRolesFromServerOrLocal,
+  loadPermissionsFromServerOrLocal,
+  saveRoleRecord,
+  deleteRoleRecord,
+  savePermissionRecord,
+  deletePermissionRecord,
+  buildPermissionMap,
+} from '@/utils/rolesPermissionsApi';
+import { isApiModeEnabled } from '@/api/client';
+import { updateEntity } from '@/api/resources';
+import {
+  invalidateRoleAccessCache,
+  codesFromPermissionRows,
+  pageAccessFromPermissionRows,
+} from '@/utils/roleModuleAccess';
+import {
+  MODULE_PAGE_TABS,
+  LEGACY_CRUD_ACTIONS,
+  MODULE_COLOR_CLASSES,
+  totalPageTabCount,
+} from '@/utils/modulePageTabs';
 
-const MODULES = [
-  { id: 'dashboard', name: 'Dashboard', icon: BarChart3, color: 'blue' },
-  { id: 'jobs', name: 'Jobs Module', icon: Wrench, color: 'orange' },
-  { id: 'customer', name: 'Customer Module', icon: Users, color: 'green' },
-  { id: 'vendors', name: 'Vendors Module', icon: Building2, color: 'purple' },
-  { id: 'labour', name: 'Employee Module', icon: UserCog, color: 'yellow' },
-  { id: 'supplier', name: 'Supplier Module', icon: Package, color: 'indigo' },
-  { id: 'inventory', name: 'Inventory Module', icon: FileText, color: 'teal' },
-  { id: 'accounts', name: 'Accounts Module', icon: DollarSign, color: 'emerald' },
-  { id: 'summary', name: 'Summary Module', icon: BarChart3, color: 'pink' },
-  { id: 'settings', name: 'Settings Module', icon: Settings2, color: 'gray' },
-];
-
-const ACTIONS = ['VIEW', 'CREATE', 'EDIT', 'DELETE'];
-
+/**
+ * Manage Permissions — draft edits locally, Apply persists to MySQL + syncs users.
+ */
 const ManagePermissionsModal = ({ isOpen, onClose }) => {
   const { user: currentUser, profile: currentProfile } = useAuthStore();
   const [roles, setRoles] = useState([]);
-  const [selectedRole, setSelectedRole] = useState(null);
-  const [permissions, setPermissions] = useState({});
+  const [selectedRoleId, setSelectedRoleId] = useState(null);
+  const [baselineMap, setBaselineMap] = useState({});
+  const [permRows, setPermRows] = useState([]);
+  const [draftMap, setDraftMap] = useState({});
   const [loading, setLoading] = useState(false);
+  const [applying, setApplying] = useState(false);
   const [isAddingRole, setIsAddingRole] = useState(false);
   const [newRoleName, setNewRoleName] = useState('');
   const [editingRoleId, setEditingRoleId] = useState(null);
   const [editingRoleName, setEditingRoleName] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterModule, setFilterModule] = useState('all');
-  const [showStats, setShowStats] = useState(true);
+  const [filterKind, setFilterKind] = useState('all'); // all | pages | capability
+  const loadedRef = useRef(false);
 
-  // Check if current user can manage permissions
-  const canManagePermissions = currentProfile?.role === 'Super Admin' || 
-                               currentProfile?.role === 'Admin' ||
-                               currentUser?.id === 'super-admin-sheddy-001';
+  const canManagePermissions =
+    currentProfile?.role === 'Super Admin' ||
+    currentProfile?.role === 'Admin' ||
+    currentProfile?.role === 'Director' ||
+    currentUser?.role === 'Super Admin' ||
+    currentUser?.email === 'admin@malwatrolley.com' ||
+    currentUser?.id === 'super-admin-sheddy-001';
 
-  useEffect(() => {
-    if (isOpen) {
-      if (!canManagePermissions) {
-        toast.error('You do not have permission to manage permissions');
-        onClose();
-        return;
+  const selectedRole = useMemo(
+    () => roles.find((r) => r.id === selectedRoleId) || null,
+    [roles, selectedRoleId]
+  );
+
+  const normalizeMap = (map) => {
+    const out = {};
+    for (const [roleId, modules] of Object.entries(map || {})) {
+      out[roleId] = {};
+      for (const [modId, actions] of Object.entries(modules || {})) {
+        const tabs = (actions || [])
+          .map(String)
+          .filter((a) => a && !LEGACY_CRUD_ACTIONS.has(a.toUpperCase()) && a !== 'VIEW');
+        const raw = actions || [];
+        const hasLegacy = raw.some((a) => LEGACY_CRUD_ACTIONS.has(String(a).toUpperCase()));
+        const hasView = raw.includes('VIEW');
+        const mod = MODULE_PAGE_TABS.find((m) => m.id === modId);
+        if ((hasLegacy || hasView) && mod) {
+          out[roleId][modId] = mod.tabs.map((t) => t.id);
+        } else {
+          out[roleId][modId] = [...new Set(tabs)];
+        }
       }
-      loadRoles();
     }
-  }, [isOpen, canManagePermissions]);
+    return out;
+  };
 
-  const loadRoles = async () => {
+  const loadAll = useCallback(async () => {
+    setLoading(true);
     try {
-      setLoading(true);
-      let rolesData = await dbOperations.getAll('roles') || [];
-      const permissionsData = await dbOperations.getAll('permissions') || [];
-      
-      // Initialize default roles if none exist
-      if (rolesData.length === 0) {
-        const defaultRoles = [
-          { id: 'role_super_admin', name: 'Super Admin', createdAt: new Date().toISOString(), status: 'active' },
-          { id: 'role_admin', name: 'Admin', createdAt: new Date().toISOString(), status: 'active' },
-          { id: 'role_accountant', name: 'Accountant', createdAt: new Date().toISOString(), status: 'active' },
-          { id: 'role_manager', name: 'Manager', createdAt: new Date().toISOString(), status: 'active' },
-          { id: 'role_user', name: 'User', createdAt: new Date().toISOString(), status: 'active' },
-        ];
-        
-        for (const role of defaultRoles) {
-          await dbOperations.insert('roles', role);
-        }
-        
-        rolesData = defaultRoles;
-        
-        // Save to backend
-        if (window.electron?.fs?.writeFile) {
-          await window.electron.fs.writeFile(
-            'C:/malwa-crm/Data_base/Settings_Module/roles.json',
-            JSON.stringify(rolesData, null, 2)
-          );
-        }
-        
-        toast.success('Default roles initialized');
-      }
-      
-      setRoles(rolesData);
-      
-      // Organize permissions by role
-      const permMap = {};
-      permissionsData.forEach(perm => {
-        if (!permMap[perm.roleId]) {
-          permMap[perm.roleId] = {};
-        }
-        if (!permMap[perm.roleId][perm.resource]) {
-          permMap[perm.roleId][perm.resource] = [];
-        }
-        permMap[perm.roleId][perm.resource].push(perm.action);
+      const [rolesData, permissionsData] = await Promise.all([
+        loadRolesFromServerOrLocal(),
+        loadPermissionsFromServerOrLocal(),
+      ]);
+      setRoles(rolesData || []);
+      setPermRows(permissionsData || []);
+      const rawMap = buildPermissionMap(permissionsData);
+      const normalized = normalizeMap(rawMap);
+      setBaselineMap(normalized);
+      setDraftMap(JSON.parse(JSON.stringify(normalized)));
+      setSelectedRoleId((prev) => {
+        if (prev && (rolesData || []).some((r) => r.id === prev)) return prev;
+        return (rolesData || [])[0]?.id || null;
       });
-      
-      setPermissions(permMap);
-      
-      if (rolesData.length > 0 && !selectedRole) {
-        setSelectedRole(rolesData[0]);
-      }
+      loadedRef.current = true;
     } catch (error) {
       console.error('Error loading roles:', error);
-      toast.error('Failed to load roles');
+      toast.error('Failed to load roles from database');
     } finally {
       setLoading(false);
     }
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) {
+      loadedRef.current = false;
+      return;
+    }
+    if (!canManagePermissions) {
+      toast.error('You do not have permission to manage permissions');
+      onClose();
+      return;
+    }
+    loadAll();
+  }, [isOpen, canManagePermissions, loadAll, onClose]);
+
+  const roleTabList = (roleId, moduleId) => draftMap[roleId]?.[moduleId] || [];
+
+  const isTabGranted = (roleId, moduleId, tabId) =>
+    roleTabList(roleId, moduleId).includes(tabId);
+
+  const isDirty = useMemo(() => {
+    if (!selectedRoleId) return false;
+    const draft = draftMap[selectedRoleId] || {};
+    const base = baselineMap[selectedRoleId] || {};
+    const modIds = new Set([...Object.keys(draft), ...Object.keys(base)]);
+    for (const modId of modIds) {
+      const a = [...(draft[modId] || [])].sort().join(',');
+      const b = [...(base[modId] || [])].sort().join(',');
+      if (a !== b) return true;
+    }
+    return false;
+  }, [selectedRoleId, draftMap, baselineMap]);
+
+  const patchDraftTab = (roleId, moduleId, tabId, grant) => {
+    setDraftMap((prev) => {
+      const next = { ...prev };
+      const role = { ...(next[roleId] || {}) };
+      const list = [...(role[moduleId] || [])];
+      const idx = list.indexOf(tabId);
+      if (grant && idx < 0) list.push(tabId);
+      if (!grant && idx >= 0) list.splice(idx, 1);
+      role[moduleId] = list;
+      next[roleId] = role;
+      return next;
+    });
+  };
+
+  const handleToggleTab = (moduleId, tabId) => {
+    if (!selectedRole || !canManagePermissions || applying) return;
+    const roleId = selectedRole.id;
+    const on = isTabGranted(roleId, moduleId, tabId);
+    patchDraftTab(roleId, moduleId, tabId, !on);
+  };
+
+  const handleGrantAllModule = (moduleId) => {
+    if (!selectedRole || applying) return;
+    const roleId = selectedRole.id;
+    const mod = MODULE_PAGE_TABS.find((m) => m.id === moduleId);
+    if (!mod) return;
+    setDraftMap((prev) => {
+      const next = { ...prev };
+      const role = { ...(next[roleId] || {}) };
+      role[moduleId] = mod.tabs.map((t) => t.id);
+      next[roleId] = role;
+      return next;
+    });
+  };
+
+  const handleClearModule = (moduleId) => {
+    if (!selectedRole || applying) return;
+    const roleId = selectedRole.id;
+    setDraftMap((prev) => {
+      const next = { ...prev };
+      const role = { ...(next[roleId] || {}) };
+      role[moduleId] = [];
+      next[roleId] = role;
+      return next;
+    });
+  };
+
+  const handleGrantAllVisible = () => {
+    if (!selectedRole || applying) return;
+    const roleId = selectedRole.id;
+    setDraftMap((prev) => {
+      const next = { ...prev };
+      const role = { ...(next[roleId] || {}) };
+      for (const mod of filteredModules) {
+        role[mod.id] = mod.tabs.map((t) => t.id);
+      }
+      next[roleId] = role;
+      return next;
+    });
+  };
+
+  const handleDiscard = () => {
+    if (!selectedRoleId) return;
+    setDraftMap((prev) => ({
+      ...prev,
+      [selectedRoleId]: JSON.parse(JSON.stringify(baselineMap[selectedRoleId] || {})),
+    }));
+    toast.message('Changes discarded');
+  };
+
+  const selectRole = (roleId) => {
+    if (roleId === selectedRoleId) return;
+    if (isDirty) {
+      const ok = window.confirm(
+        'Unsaved permission changes will be lost. Switch role anyway?\n\nClick Cancel, then Apply to save first.'
+      );
+      if (!ok) return;
+      setDraftMap((prev) => ({
+        ...prev,
+        [selectedRoleId]: JSON.parse(JSON.stringify(baselineMap[selectedRoleId] || {})),
+      }));
+    }
+    setSelectedRoleId(roleId);
+  };
+
+  const handleApply = async () => {
+    if (!selectedRole || !canManagePermissions) return;
+    if (!isDirty) {
+      toast.message('No changes to apply');
+      return;
+    }
+    const roleId = selectedRole.id;
+    const roleName = selectedRole.name;
+    setApplying(true);
+    try {
+      const desired = draftMap[roleId] || {};
+      const existingRows = permRows.filter((p) => p.roleId === roleId);
+
+      for (const row of existingRows) {
+        await deletePermissionRecord(row.id);
+      }
+
+      const created = [];
+      for (const mod of MODULE_PAGE_TABS) {
+        const tabs = desired[mod.id] || [];
+        for (const tabId of tabs) {
+          const id =
+            typeof crypto !== 'undefined' && crypto.randomUUID
+              ? crypto.randomUUID()
+              : `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`.slice(0, 36);
+          const row = {
+            id,
+            roleId,
+            resource: mod.id,
+            module: mod.id,
+            action: tabId,
+            page_tab: tabId,
+            granted: 1,
+          };
+          await savePermissionRecord(row);
+          created.push(row);
+        }
+      }
+
+      const otherRows = permRows.filter((p) => p.roleId !== roleId);
+      const nextRows = [...otherRows, ...created];
+      setPermRows(nextRows);
+      const nextBaseline = {
+        ...baselineMap,
+        [roleId]: JSON.parse(JSON.stringify(desired)),
+      };
+      setBaselineMap(nextBaseline);
+      setDraftMap((prev) => ({
+        ...prev,
+        [roleId]: JSON.parse(JSON.stringify(desired)),
+      }));
+
+      invalidateRoleAccessCache();
+
+      const codes = codesFromPermissionRows(created);
+      const pageAccess = pageAccessFromPermissionRows(created);
+      const allProfiles = (await dbOperations.getAll('profiles')) || [];
+      const matched = allProfiles.filter(
+        (p) =>
+          p.roleId === roleId ||
+          String(p.role || '').trim().toLowerCase() === String(roleName || '').trim().toLowerCase()
+      );
+      for (const profile of matched) {
+        const nextProfile = {
+          ...profile,
+          permissions: codes,
+          roleId,
+          updated_at: new Date().toISOString(),
+        };
+        try {
+          if (isApiModeEnabled()) await updateEntity('profiles', profile.id, nextProfile);
+        } catch {
+          /* best effort */
+        }
+        try {
+          await dbOperations.put('profiles', nextProfile);
+        } catch {
+          /* ignore */
+        }
+        const visibility = {
+          id: `visibility_${profile.id || profile.userId}`,
+          userId: profile.id || profile.userId,
+          pageAccess,
+          updated_at: new Date().toISOString(),
+        };
+        try {
+          await dbOperations.put('user_page_visibility', visibility);
+        } catch {
+          /* ignore */
+        }
+      }
+
+      if (matched.length) {
+        toast.success(
+          `Applied for ${roleName} — ${created.length} grant(s), ${matched.length} user(s) synced`
+        );
+      } else {
+        toast.warning(
+          `Saved ${roleName} grants (${created.length}), but 0 users are assigned this role. Open User Management and set the user's role to "${roleName}", then Apply again (or ask them to re-login after assignment).`
+        );
+      }
+    } catch (error) {
+      console.error(error);
+      toast.error(error?.message || 'Failed to apply permissions');
+      await loadAll();
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const uniqueCopyName = (baseName) => {
+    const existing = new Set(roles.map((r) => String(r.name || '').trim().toLowerCase()));
+    let name = `${baseName} (Copy)`;
+    if (!existing.has(name.toLowerCase())) return name;
+    for (let i = 2; i < 100; i += 1) {
+      name = `${baseName} (Copy ${i})`;
+      if (!existing.has(name.toLowerCase())) return name;
+    }
+    return `${baseName} (Copy ${Date.now().toString(36)})`;
   };
 
   const handleCreateRole = async () => {
@@ -117,514 +367,315 @@ const ManagePermissionsModal = ({ isOpen, onClose }) => {
       toast.error('Please enter a role name');
       return;
     }
-
     try {
-      const roleData = {
-        id: `role_${Date.now()}`,
-        name: newRoleName,
+      await saveRoleRecord({
+        id: `role_${Date.now()}`.slice(0, 36),
+        name: newRoleName.trim(),
         createdAt: new Date().toISOString(),
-        status: 'active'
-      };
-
-      await dbOperations.insert('roles', roleData);
-      
-      // Save to backend
-      if (window.electron?.fs?.writeFile) {
-        const allRoles = await dbOperations.getAll('roles');
-        await window.electron.fs.writeFile(
-          'C:/malwa-crm/Data_base/Settings_Module/roles.json',
-          JSON.stringify(allRoles, null, 2)
-        );
-      }
-      
-      toast.success('Role created successfully');
+        status: 'active',
+      });
+      toast.success('Role created');
       setNewRoleName('');
       setIsAddingRole(false);
-      loadRoles();
+      await loadAll();
     } catch (error) {
-      console.error('Error creating role:', error);
-      toast.error('Failed to create role');
+      toast.error(error?.message || 'Failed to create role');
     }
   };
 
   const handleDeleteRole = async (roleId) => {
-    const roleToDelete = roles.find(r => r.id === roleId);
-    
-    // Prevent deletion of critical roles
+    const roleToDelete = roles.find((r) => r.id === roleId);
     if (['Super Admin', 'Admin'].includes(roleToDelete?.name)) {
-      toast.error('Cannot delete system roles (Super Admin, Admin)');
+      toast.error('Cannot delete system roles');
       return;
     }
-
-    if (!confirm(`Are you sure you want to delete the role "${roleToDelete?.name}"? This action cannot be undone.`)) return;
-
+    if (!confirm(`Delete role "${roleToDelete?.name}"?`)) return;
     try {
       setLoading(true);
-      
-      // Check if any users are assigned to this role
       const allProfiles = await dbOperations.getAll('profiles');
-      const usersWithRole = allProfiles.filter(p => p.role === roleToDelete.name);
-      
+      const roleNameLc = String(roleToDelete?.name || '')
+        .trim()
+        .toLowerCase();
+      const usersWithRole = (allProfiles || []).filter((p) => {
+        if (!p || p.deleted_at || p.deletedAt) return false;
+        if (p.roleId === roleId) return true;
+        return String(p.role || '').trim().toLowerCase() === roleNameLc;
+      });
       if (usersWithRole.length > 0) {
-        toast.error(`Cannot delete role. ${usersWithRole.length} user(s) are assigned to this role.`);
-        setLoading(false);
+        const names = usersWithRole
+          .slice(0, 3)
+          .map((p) => p.name || p.email || p.id)
+          .join(', ');
+        toast.error(
+          `Cannot delete: ${usersWithRole.length} user(s) still on "${roleToDelete?.name}" (${names}). Reassign them in User Management first.`
+        );
         return;
       }
-
-      await dbOperations.delete('roles', roleId);
-      
-      // Delete associated permissions
-      const allPermissions = await dbOperations.getAll('permissions');
-      const rolePermissions = allPermissions.filter(p => p.roleId === roleId);
-      for (const perm of rolePermissions) {
-        await dbOperations.delete('permissions', perm.id);
+      for (const perm of permRows.filter((p) => p.roleId === roleId)) {
+        await deletePermissionRecord(perm.id);
       }
-      
-      // Save to backend
-      if (window.electron?.fs?.writeFile) {
-        const [updatedRoles, updatedPermissions] = await Promise.all([
-          dbOperations.getAll('roles'),
-          dbOperations.getAll('permissions')
-        ]);
-        
-        await Promise.all([
-          window.electron.fs.writeFile(
-            'C:/malwa-crm/Data_base/Settings_Module/roles.json',
-            JSON.stringify(updatedRoles, null, 2)
-          ),
-          window.electron.fs.writeFile(
-            'C:/malwa-crm/Data_base/Settings_Module/permissions.json',
-            JSON.stringify(updatedPermissions, null, 2)
-          )
-        ]);
-      }
-      
-      toast.success(`Role "${roleToDelete.name}" deleted successfully`);
-      setSelectedRole(null);
-      loadRoles();
+      await deleteRoleRecord(roleId);
+      invalidateRoleAccessCache();
+      toast.success('Role deleted');
+      if (selectedRoleId === roleId) setSelectedRoleId(null);
+      await loadAll();
     } catch (error) {
-      console.error('Error deleting role:', error);
-      toast.error('Failed to delete role');
+      toast.error(error?.message || 'Failed to delete role');
+      await loadAll();
     } finally {
       setLoading(false);
     }
   };
 
-  const handleTogglePermission = async (moduleId, action) => {
-    if (!selectedRole) return;
-
+  const handleDuplicateRole = async (roleId) => {
     try {
-      const roleId = selectedRole.id;
-      const currentPerms = permissions[roleId]?.[moduleId] || [];
-      const hasPermission = currentPerms.includes(action);
-
-      if (hasPermission) {
-        // Remove permission
-        const allPermissions = await dbOperations.getAll('permissions');
-        const permToDelete = allPermissions.find(
-          p => p.roleId === roleId && p.resource === moduleId && p.action === action
-        );
-        
-        if (permToDelete) {
-          await dbOperations.delete('permissions', permToDelete.id);
+      const roleToDuplicate = roles.find((r) => r.id === roleId);
+      if (!roleToDuplicate) return;
+      const copyName = uniqueCopyName(roleToDuplicate.name);
+      const newRoleId =
+        typeof crypto !== 'undefined' && crypto.randomUUID
+          ? crypto.randomUUID()
+          : `role_${Date.now()}`.slice(0, 36);
+      await saveRoleRecord({
+        id: newRoleId,
+        name: copyName,
+        createdAt: new Date().toISOString(),
+        status: 'active',
+      });
+      const sourceTabs = draftMap[roleId] || baselineMap[roleId] || {};
+      for (const mod of MODULE_PAGE_TABS) {
+        for (const tabId of sourceTabs[mod.id] || []) {
+          const id =
+            typeof crypto !== 'undefined' && crypto.randomUUID
+              ? crypto.randomUUID()
+              : `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`.slice(0, 36);
+          await savePermissionRecord({
+            id,
+            roleId: newRoleId,
+            resource: mod.id,
+            module: mod.id,
+            action: tabId,
+            page_tab: tabId,
+            granted: 1,
+          });
         }
-      } else {
-        // Add permission
-        const permData = {
-          id: `perm_${Date.now()}_${Math.random()}`,
-          roleId: roleId,
-          resource: moduleId,
-          action: action,
-          createdAt: new Date().toISOString()
-        };
-        
-        await dbOperations.insert('permissions', permData);
       }
-      
-      // Save to backend
-      if (window.electron?.fs?.writeFile) {
-        const allPermissions = await dbOperations.getAll('permissions');
-        await window.electron.fs.writeFile(
-          'C:/malwa-crm/Data_base/Settings_Module/permissions.json',
-          JSON.stringify(allPermissions, null, 2)
-        );
-      }
-      
-      loadRoles();
+      toast.success(`Duplicated as "${copyName}"`);
+      await loadAll();
     } catch (error) {
-      console.error('Error toggling permission:', error);
-      toast.error('Failed to update permission');
-    }
-  };
-
-  const handleSelectAllModule = async (moduleId) => {
-    if (!selectedRole) return;
-
-    try {
-      const roleId = selectedRole.id;
-      const currentPerms = permissions[roleId]?.[moduleId] || [];
-      const allSelected = ACTIONS.every(action => currentPerms.includes(action));
-
-      if (allSelected) {
-        // Remove all permissions for this module
-        const allPermissions = await dbOperations.getAll('permissions');
-        const permsToDelete = allPermissions.filter(
-          p => p.roleId === roleId && p.resource === moduleId
-        );
-        
-        for (const perm of permsToDelete) {
-          await dbOperations.delete('permissions', perm.id);
-        }
-      } else {
-        // Add all permissions for this module
-        const allPermissions = await dbOperations.getAll('permissions');
-        
-        for (const action of ACTIONS) {
-          const exists = allPermissions.find(
-            p => p.roleId === roleId && p.resource === moduleId && p.action === action
-          );
-          
-          if (!exists) {
-            const permData = {
-              id: `perm_${Date.now()}_${action}_${Math.random()}`,
-              roleId: roleId,
-              resource: moduleId,
-              action: action,
-              createdAt: new Date().toISOString()
-            };
-            
-            await dbOperations.insert('permissions', permData);
-          }
-        }
-      }
-      
-      // Save to backend
-      if (window.electron?.fs?.writeFile) {
-        const allPermissions = await dbOperations.getAll('permissions');
-        await window.electron.fs.writeFile(
-          'C:/malwa-crm/Data_base/Settings_Module/permissions.json',
-          JSON.stringify(allPermissions, null, 2)
-        );
-      }
-      
-      loadRoles();
-      toast.success(`Module permissions updated for ${selectedRole.name}`);
-    } catch (error) {
-      console.error('Error selecting all permissions:', error);
-      toast.error('Failed to update permissions');
+      toast.error(error?.message || 'Failed to duplicate role');
     }
   };
 
   const handleEditRole = async (roleId, newName) => {
-    if (!newName.trim()) {
-      toast.error('Role name cannot be empty');
-      return;
-    }
-
-    const roleToEdit = roles.find(r => r.id === roleId);
-    
-    // Prevent editing system roles
+    if (!newName.trim()) return;
+    const roleToEdit = roles.find((r) => r.id === roleId);
     if (['Super Admin', 'Admin'].includes(roleToEdit?.name)) {
-      toast.error('Cannot rename system roles (Super Admin, Admin)');
+      toast.error('Cannot rename system roles');
       setEditingRoleId(null);
-      setEditingRoleName('');
       return;
     }
-
     try {
-      const updatedRole = {
-        ...roleToEdit,
-        name: newName,
-        updatedAt: new Date().toISOString()
-      };
-
-      await dbOperations.update('roles', roleId, updatedRole);
-      
-      // Update all users with this role
-      const allProfiles = await dbOperations.getAll('profiles');
-      const usersWithRole = allProfiles.filter(p => p.role === roleToEdit.name);
-      
-      for (const profile of usersWithRole) {
-        await dbOperations.update('profiles', profile.id, {
-          ...profile,
-          role: newName,
-          updatedAt: new Date().toISOString()
-        });
+      await saveRoleRecord(
+        { ...roleToEdit, name: newName.trim(), updated_at: new Date().toISOString() },
+        { isUpdate: true }
+      );
+      const allProfiles = (await dbOperations.getAll('profiles')) || [];
+      for (const profile of allProfiles.filter((p) => p.role === roleToEdit.name)) {
+        const next = { ...profile, role: newName.trim() };
+        try {
+          if (isApiModeEnabled()) await updateEntity('profiles', profile.id, next);
+        } catch {
+          /* optional */
+        }
+        await dbOperations.put('profiles', next);
       }
-      
-      // Save to backend
-      if (window.electron?.fs?.writeFile) {
-        const [updatedRoles, updatedProfiles] = await Promise.all([
-          dbOperations.getAll('roles'),
-          dbOperations.getAll('profiles')
-        ]);
-        
-        await Promise.all([
-          window.electron.fs.writeFile(
-            'C:/malwa-crm/Data_base/Settings_Module/roles.json',
-            JSON.stringify(updatedRoles, null, 2)
-          ),
-          window.electron.fs.writeFile(
-            'C:/malwa-crm/Data_base/Settings_Module/profiles.json',
-            JSON.stringify(updatedProfiles, null, 2)
-          )
-        ]);
-      }
-      
-      toast.success(`Role renamed to "${newName}"`);
+      toast.success('Role renamed');
       setEditingRoleId(null);
-      setEditingRoleName('');
-      loadRoles();
+      await loadAll();
     } catch (error) {
-      console.error('Error editing role:', error);
-      toast.error('Failed to rename role');
+      toast.error(error?.message || 'Failed to rename');
     }
   };
 
-  const handleDuplicateRole = async (roleId) => {
-    try {
-      const roleToDuplicate = roles.find(r => r.id === roleId);
-      if (!roleToDuplicate) return;
-
-      const newRoleName = `${roleToDuplicate.name} (Copy)`;
-      const newRoleId = `role_${Date.now()}`;
-
-      const newRole = {
-        id: newRoleId,
-        name: newRoleName,
-        createdAt: new Date().toISOString(),
-        status: 'active'
-      };
-
-      await dbOperations.insert('roles', newRole);
-
-      // Copy all permissions
-      const allPermissions = await dbOperations.getAll('permissions');
-      const rolePermissions = allPermissions.filter(p => p.roleId === roleId);
-      
-      for (const perm of rolePermissions) {
-        const newPerm = {
-          id: `perm_${Date.now()}_${Math.random()}`,
-          roleId: newRoleId,
-          resource: perm.resource,
-          action: perm.action,
-          createdAt: new Date().toISOString()
-        };
-        await dbOperations.insert('permissions', newPerm);
+  const getStats = (roleId) => {
+    let granted = 0;
+    for (const mod of MODULE_PAGE_TABS) {
+      for (const tab of mod.tabs) {
+        if (isTabGranted(roleId, mod.id, tab.id)) granted += 1;
       }
-
-      // Save to backend
-      if (window.electron?.fs?.writeFile) {
-        const [updatedRoles, updatedPermissions] = await Promise.all([
-          dbOperations.getAll('roles'),
-          dbOperations.getAll('permissions')
-        ]);
-        
-        await Promise.all([
-          window.electron.fs.writeFile(
-            'C:/malwa-crm/Data_base/Settings_Module/roles.json',
-            JSON.stringify(updatedRoles, null, 2)
-          ),
-          window.electron.fs.writeFile(
-            'C:/malwa-crm/Data_base/Settings_Module/permissions.json',
-            JSON.stringify(updatedPermissions, null, 2)
-          )
-        ]);
-      }
-
-      toast.success(`Role duplicated as "${newRoleName}"`);
-      loadRoles();
-    } catch (error) {
-      console.error('Error duplicating role:', error);
-      toast.error('Failed to duplicate role');
     }
-  };
-
-  // Calculate permission statistics
-  const getPermissionStats = (roleId) => {
-    const rolePerms = permissions[roleId] || {};
-    const totalModules = MODULES.length;
-    const totalPossiblePerms = totalModules * ACTIONS.length;
-    
-    let grantedPerms = 0;
-    Object.values(rolePerms).forEach(actions => {
-      grantedPerms += actions.length;
-    });
-
-    const modulesWithAccess = Object.keys(rolePerms).length;
-    const percentageGranted = Math.round((grantedPerms / totalPossiblePerms) * 100);
-
+    const total = totalPageTabCount();
     return {
-      grantedPerms,
-      totalPossiblePerms,
-      modulesWithAccess,
-      totalModules,
-      percentageGranted
+      granted,
+      total,
+      pct: total ? Math.round((granted / total) * 100) : 0,
     };
   };
 
-  // Filter modules based on search and filter
-  const filteredModules = MODULES.filter(module => {
-    const matchesSearch = module.name.toLowerCase().includes(searchQuery.toLowerCase());
-    const matchesFilter = filterModule === 'all' || module.id === filterModule;
-    return matchesSearch && matchesFilter;
-  });
+  const filteredModules = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return MODULE_PAGE_TABS.filter((m) => {
+      if (filterKind === 'pages' && m.kind === 'capability') return false;
+      if (filterKind === 'capability' && m.kind !== 'capability') return false;
+      if (!q) return true;
+      if (m.name.toLowerCase().includes(q)) return true;
+      if ((m.description || '').toLowerCase().includes(q)) return true;
+      return m.tabs.some((t) => t.label.toLowerCase().includes(q));
+    });
+  }, [searchQuery, filterKind]);
+
+  const selectedStats = selectedRoleId ? getStats(selectedRoleId) : null;
+
+  const handleClose = () => {
+    if (isDirty) {
+      const ok = window.confirm('You have unsaved permission changes. Close without applying?');
+      if (!ok) return;
+    }
+    onClose();
+  };
 
   return (
-    <Modal isOpen={isOpen} onClose={onClose} title="Manage Permissions & Roles" size="3xl">
-      <div className="flex h-[700px] gap-4">
-        {/* Left Sidebar - Roles */}
-        <div className="w-[30%] border-r border-gray-200 dark:border-gray-700 pr-4 flex flex-col">
-          <div className="mb-4">
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="font-bold text-lg text-gray-800 dark:text-gray-200 flex items-center gap-2">
-                <Shield className="w-5 h-5 text-purple-600" />
-                Roles
-              </h3>
-              <Button
-                size="sm"
-                onClick={() => setIsAddingRole(true)}
-                className="bg-green-600 hover:bg-green-700 text-white"
-                disabled={!canManagePermissions}
-              >
-                <Plus className="w-4 h-4" />
-              </Button>
-            </div>
-            
-            {isAddingRole && (
-              <div className="mb-3 p-3 bg-gray-50 dark:bg-gray-800 rounded-lg border-2 border-green-500">
-                <input
-                  type="text"
-                  value={newRoleName}
-                  onChange={(e) => setNewRoleName(e.target.value)}
-                  placeholder="Enter role name..."
-                  className="w-full p-2 text-sm border border-gray-300 dark:border-gray-600 rounded mb-2 dark:bg-gray-700 dark:text-dark-text focus:ring-2 focus:ring-green-500"
-                  autoFocus
-                  onKeyPress={(e) => e.key === 'Enter' && handleCreateRole()}
-                />
-                <div className="flex gap-2">
-                  <Button size="sm" onClick={handleCreateRole} className="bg-green-600 hover:bg-green-700 text-white flex-1">
-                    <Check className="w-3 h-3 mr-1" /> Save
-                  </Button>
-                  <Button size="sm" onClick={() => { setIsAddingRole(false); setNewRoleName(''); }} className="bg-gray-500 hover:bg-gray-600 text-white flex-1">
-                    <X className="w-3 h-3 mr-1" /> Cancel
-                  </Button>
-                </div>
+    <Modal isOpen={isOpen} onClose={handleClose} title="Manage Permissions & Roles" size="3xl">
+      <div className="flex h-[min(720px,82vh)] gap-0 -mx-1">
+        {/* Roles rail */}
+        <aside className="w-[30%] min-w-[220px] max-w-[280px] border-r border-slate-200 dark:border-slate-700 bg-gradient-to-b from-slate-50 to-white dark:from-slate-950 dark:to-slate-900 rounded-l-xl flex flex-col">
+          <div className="px-3 pt-3 pb-2 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <div className="p-1.5 rounded-lg bg-brand-red/10 text-brand-red">
+                <Shield className="w-4 h-4" />
               </div>
-            )}
-
-            <div className="text-xs text-gray-500 dark:text-gray-400 mb-2">
-              {roles.length} Role{roles.length !== 1 ? 's' : ''} • Click to configure
+              <div>
+                <h3 className="font-bold text-sm text-slate-900 dark:text-white leading-tight">Roles</h3>
+                <p className="text-[10px] text-slate-500">{roles.length} defined</p>
+              </div>
             </div>
+            <button
+              type="button"
+              onClick={() => setIsAddingRole(true)}
+              className="h-8 w-8 inline-flex items-center justify-center rounded-lg bg-brand-red text-white shadow-sm hover:brightness-110"
+              title="Add role"
+            >
+              <Plus className="w-4 h-4" />
+            </button>
           </div>
-          
-          <div className="space-y-2 overflow-y-auto flex-1 pr-2 custom-scrollbar">
-            {loading ? (
-              <div className="flex items-center justify-center py-8">
-                <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-purple-600"></div>
+
+          {isAddingRole && (
+            <div className="mx-3 mb-2 p-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 space-y-1.5">
+              <input
+                value={newRoleName}
+                onChange={(e) => setNewRoleName(e.target.value)}
+                placeholder="New role name"
+                className="w-full p-2 text-sm border rounded-lg dark:bg-slate-800 dark:border-slate-600"
+                autoFocus
+                onKeyDown={(e) => e.key === 'Enter' && handleCreateRole()}
+              />
+              <div className="flex gap-1">
+                <Button size="sm" onClick={handleCreateRole} className="flex-1 bg-emerald-600 text-white">
+                  <Check className="w-3.5 h-3.5" />
+                </Button>
+                <Button size="sm" onClick={() => setIsAddingRole(false)} className="flex-1" variant="secondary">
+                  <X className="w-3.5 h-3.5" />
+                </Button>
               </div>
-            ) : roles.length === 0 ? (
-              <div className="text-center py-8">
-                <Shield className="w-12 h-12 mx-auto mb-2 text-gray-400" />
-                <p className="text-sm text-gray-500">No roles found</p>
-                <p className="text-xs text-gray-400 mt-1">Click + to create one</p>
-              </div>
+            </div>
+          )}
+
+          <div className="flex-1 overflow-y-auto px-2 pb-3 space-y-1.5">
+            {loading && !roles.length ? (
+              <div className="py-10 text-center text-sm text-slate-500">Loading…</div>
             ) : (
               roles.map((role) => {
-                const stats = getPermissionStats(role.id);
-                const isSystemRole = ['Super Admin', 'Admin'].includes(role.name);
-                
+                const stats = getStats(role.id);
+                const isSystem = ['Super Admin', 'Admin'].includes(role.name);
+                const active = selectedRoleId === role.id;
                 return (
                   <div
                     key={role.id}
-                    className={`p-3 rounded-lg transition-all border-2 ${
-                      selectedRole?.id === role.id
-                        ? 'bg-purple-50 dark:bg-purple-900/30 border-purple-500 shadow-md'
-                        : 'bg-white dark:bg-gray-800 border-gray-200 dark:border-gray-700 hover:border-purple-300 dark:hover:border-purple-600 hover:shadow'
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => selectRole(role.id)}
+                    onKeyDown={(e) => e.key === 'Enter' && selectRole(role.id)}
+                    className={`group p-2.5 rounded-xl border transition-all cursor-pointer ${
+                      active
+                        ? 'border-brand-red bg-white dark:bg-slate-900 shadow-md ring-1 ring-brand-red/30'
+                        : 'border-transparent hover:border-slate-200 hover:bg-white/80 dark:hover:bg-slate-900/60'
                     }`}
                   >
                     {editingRoleId === role.id ? (
-                      <div className="space-y-2">
+                      <div className="flex gap-1" onClick={(e) => e.stopPropagation()}>
                         <input
-                          type="text"
+                          className="flex-1 text-sm border rounded-lg px-2 dark:bg-slate-800"
                           value={editingRoleName}
                           onChange={(e) => setEditingRoleName(e.target.value)}
-                          className="w-full p-1.5 text-sm border border-purple-300 dark:border-purple-600 rounded dark:bg-gray-700 dark:text-dark-text focus:ring-2 focus:ring-purple-500"
                           autoFocus
-                          onKeyPress={(e) => e.key === 'Enter' && handleEditRole(role.id, editingRoleName)}
                         />
-                        <div className="flex gap-1">
-                          <Button size="sm" onClick={() => handleEditRole(role.id, editingRoleName)} className="bg-green-600 hover:bg-green-700 text-white flex-1 text-xs py-1">
-                            <Check className="w-3 h-3" />
-                          </Button>
-                          <Button size="sm" onClick={() => { setEditingRoleId(null); setEditingRoleName(''); }} className="bg-gray-500 hover:bg-gray-600 text-white flex-1 text-xs py-1">
-                            <X className="w-3 h-3" />
-                          </Button>
-                        </div>
+                        <button type="button" onClick={() => handleEditRole(role.id, editingRoleName)}>
+                          <Check className="w-4 h-4 text-emerald-600" />
+                        </button>
+                        <button type="button" onClick={() => setEditingRoleId(null)}>
+                          <X className="w-4 h-4" />
+                        </button>
                       </div>
                     ) : (
                       <>
-                        <div className="flex items-start justify-between mb-2" onClick={() => setSelectedRole(role)}>
-                          <div className="flex items-start gap-2 flex-1 cursor-pointer">
-                            <Shield className={`w-4 h-4 mt-0.5 ${isSystemRole ? 'text-yellow-500' : 'text-purple-600'}`} />
-                            <div className="flex-1 min-w-0">
-                              <div className="font-semibold text-sm dark:text-dark-text truncate">{role.name}</div>
-                              {isSystemRole && (
-                                <span className="inline-block mt-1 px-2 py-0.5 text-xs bg-yellow-100 dark:bg-yellow-900/30 text-yellow-800 dark:text-yellow-300 rounded">
-                                  System Role
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          
-                          {!isSystemRole && canManagePermissions && (
-                            <div className="flex gap-1 ml-2" onClick={(e) => e.stopPropagation()}>
+                        <div className="flex items-start justify-between gap-1">
+                          <span className="font-semibold text-sm text-slate-900 dark:text-white break-words min-w-0 flex-1 leading-snug">
+                            {role.name || role.role_name || role.id}
+                          </span>
+                          {!isSystem && (
+                            <div
+                              className="flex gap-0.5 shrink-0 opacity-70 group-hover:opacity-100"
+                              onClick={(e) => e.stopPropagation()}
+                            >
                               <button
+                                type="button"
+                                className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
+                                title="Rename"
                                 onClick={() => {
                                   setEditingRoleId(role.id);
                                   setEditingRoleName(role.name);
                                 }}
-                                className="p-1 hover:bg-blue-100 dark:hover:bg-blue-900/30 rounded transition-colors"
-                                title="Rename role"
                               >
-                                <Edit2 className="w-3 h-3 text-blue-600" />
+                                <Edit2 className="w-3 h-3 text-sky-600" />
                               </button>
                               <button
+                                type="button"
+                                className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
+                                title="Duplicate"
                                 onClick={() => handleDuplicateRole(role.id)}
-                                className="p-1 hover:bg-green-100 dark:hover:bg-green-900/30 rounded transition-colors"
-                                title="Duplicate role"
                               >
-                                <Plus className="w-3 h-3 text-green-600" />
+                                <Copy className="w-3 h-3 text-emerald-600" />
                               </button>
                               <button
+                                type="button"
+                                className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
+                                title="Delete"
                                 onClick={() => handleDeleteRole(role.id)}
-                                className="p-1 hover:bg-red-100 dark:hover:bg-red-900/30 rounded transition-colors"
-                                title="Delete role"
                               >
                                 <Trash2 className="w-3 h-3 text-red-600" />
                               </button>
                             </div>
                           )}
                         </div>
-                        
-                        {/* Permission Stats */}
-                        <div className="mt-2 pt-2 border-t border-gray-200 dark:border-gray-700">
-                          <div className="flex items-center justify-between text-xs mb-1">
-                            <span className="text-gray-600 dark:text-gray-400">Permissions</span>
-                            <span className="font-semibold text-purple-600 dark:text-purple-400">
-                              {stats.percentageGranted}%
+                        <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-500">
+                          <span>
+                            {stats.granted}/{stats.total} · {stats.pct}%
+                            {active && isDirty ? (
+                              <span className="ml-1 text-amber-600 font-semibold">unsaved</span>
+                            ) : null}
+                          </span>
+                          {isSystem ? (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-700 text-[9px] font-bold uppercase tracking-wide">
+                              system
                             </span>
-                          </div>
-                          <div className="w-full bg-gray-200 dark:bg-gray-700 rounded-full h-1.5">
-                            <div 
-                              className="bg-gradient-to-r from-purple-500 to-pink-500 h-1.5 rounded-full transition-all"
-                              style={{ width: `${stats.percentageGranted}%` }}
-                            ></div>
-                          </div>
-                          <div className="flex items-center justify-between mt-1 text-xs text-gray-500 dark:text-gray-400">
-                            <span>{stats.grantedPerms} granted</span>
-                            <span>{stats.modulesWithAccess}/{stats.totalModules} modules</span>
-                          </div>
+                          ) : null}
+                        </div>
+                        <div className="h-1.5 mt-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-gradient-to-r from-brand-red to-orange-500 transition-all"
+                            style={{ width: `${stats.pct}%` }}
+                          />
                         </div>
                       </>
                     )}
@@ -633,195 +684,218 @@ const ManagePermissionsModal = ({ isOpen, onClose }) => {
               })
             )}
           </div>
-        </div>
+        </aside>
 
-        {/* Right Panel - Permissions Matrix */}
-        <div className="w-[70%] flex flex-col overflow-hidden">
+        {/* Grants panel */}
+        <section className="flex-1 flex flex-col min-w-0 bg-white dark:bg-slate-950 rounded-r-xl">
           {selectedRole ? (
             <>
-              {/* Header with Role Info and Controls */}
-              <div className="mb-4 p-4 bg-gradient-to-r from-purple-100 via-pink-100 to-blue-100 dark:from-purple-900/30 dark:via-pink-900/30 dark:to-blue-900/30 rounded-lg border border-purple-200 dark:border-purple-700">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-3">
-                    <div className="p-2 bg-white dark:bg-gray-800 rounded-lg shadow-sm">
-                      <Shield className="w-8 h-8 text-purple-600" />
+              <header className="px-4 pt-3 pb-3 border-b border-slate-100 dark:border-slate-800 space-y-3">
+                <div className="flex items-start justify-between gap-3 flex-wrap">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h2 className="text-lg font-bold text-slate-900 dark:text-white">
+                        {selectedRole.name}
+                      </h2>
+                      {isDirty ? (
+                        <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200">
+                          Draft
+                        </span>
+                      ) : (
+                        <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+                          Synced
+                        </span>
+                      )}
                     </div>
-                    <div>
-                      <h2 className="text-xl font-bold text-purple-900 dark:text-purple-300">{selectedRole.name}</h2>
-                      <p className="text-sm text-gray-600 dark:text-gray-400">Configure access permissions</p>
-                    </div>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Toggle pages & capabilities, then <strong>Apply</strong>
+                      {selectedStats
+                        ? ` · ${selectedStats.granted}/${selectedStats.total} grants`
+                        : ''}
+                    </p>
                   </div>
-                  
-                  <div className="flex items-center gap-2">
-                    <button
-                      onClick={() => setShowStats(!showStats)}
-                      className="px-3 py-1.5 text-sm bg-white dark:bg-gray-800 border border-purple-300 dark:border-purple-600 rounded-lg hover:bg-purple-50 dark:hover:bg-purple-900/20 transition-colors"
-                    >
-                      {showStats ? <Eye className="w-4 h-4" /> : <AlertCircle className="w-4 h-4" />}
-                    </button>
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                    <input
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Search modules…"
+                      className="text-sm border border-slate-200 dark:border-slate-700 rounded-xl pl-8 pr-3 py-2 dark:bg-slate-900 w-48 focus:outline-none focus:ring-2 focus:ring-brand-red/30"
+                    />
                   </div>
                 </div>
-                
-                {/* Stats Overview */}
-                {showStats && (
-                  <div className="mt-4 grid grid-cols-4 gap-3">
-                    {(() => {
-                      const stats = getPermissionStats(selectedRole.id);
-                      return (
-                        <>
-                          <div className="bg-white dark:bg-gray-800 p-3 rounded-lg shadow-sm">
-                            <div className="text-xs text-gray-600 dark:text-gray-400 mb-1">Total Permissions</div>
-                            <div className="text-2xl font-bold text-purple-600 dark:text-purple-400">{stats.grantedPerms}</div>
-                          </div>
-                          <div className="bg-white dark:bg-gray-800 p-3 rounded-lg shadow-sm">
-                            <div className="text-xs text-gray-600 dark:text-gray-400 mb-1">Module Access</div>
-                            <div className="text-2xl font-bold text-blue-600 dark:text-blue-400">{stats.modulesWithAccess}/{stats.totalModules}</div>
-                          </div>
-                          <div className="bg-white dark:bg-gray-800 p-3 rounded-lg shadow-sm">
-                            <div className="text-xs text-gray-600 dark:text-gray-400 mb-1">Coverage</div>
-                            <div className="text-2xl font-bold text-green-600 dark:text-green-400">{stats.percentageGranted}%</div>
-                          </div>
-                          <div className="bg-white dark:bg-gray-800 p-3 rounded-lg shadow-sm">
-                            <div className="text-xs text-gray-600 dark:text-gray-400 mb-1">Status</div>
-                            <div className="text-sm font-semibold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
-                              <CheckCircle2 className="w-4 h-4" />
-                              {selectedRole.status || 'Active'}
-                            </div>
-                          </div>
-                        </>
-                      );
-                    })()}
-                  </div>
-                )}
-              </div>
 
-              {/* Search and Filter */}
-              <div className="mb-4 flex gap-3">
-                <input
-                  type="text"
-                  placeholder="Search modules..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  className="flex-1 px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg dark:bg-gray-800 dark:text-dark-text focus:ring-2 focus:ring-purple-500"
-                />
-                <select
-                  value={filterModule}
-                  onChange={(e) => setFilterModule(e.target.value)}
-                  className="px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg dark:bg-gray-800 dark:text-dark-text focus:ring-2 focus:ring-purple-500"
-                >
-                  <option value="all">All Modules</option>
-                  {MODULES.map(module => (
-                    <option key={module.id} value={module.id}>{module.name}</option>
-                  ))}
-                </select>
-              </div>
-
-              {/* Permissions Grid */}
-              <div className="flex-1 overflow-y-auto pr-2 custom-scrollbar">
-                <div className="space-y-3">
-                  {filteredModules.map((module) => {
-                    const IconComponent = module.icon;
-                    const modulePerms = permissions[selectedRole.id]?.[module.id] || [];
-                    const allSelected = ACTIONS.every(action => modulePerms.includes(action));
-                    const someSelected = ACTIONS.some(action => modulePerms.includes(action));
-                    
+                <div className="flex items-center gap-2 flex-wrap">
+                  {[
+                    { id: 'all', label: 'All', icon: LayoutGrid },
+                    { id: 'pages', label: 'Pages', icon: Sparkles },
+                    { id: 'capability', label: 'Capabilities', icon: Lock },
+                  ].map((chip) => {
+                    const Icon = chip.icon;
+                    const on = filterKind === chip.id;
                     return (
-                      <Card key={module.id} className="p-4 hover:shadow-md transition-shadow">
-                        <div className="flex items-center justify-between mb-3">
-                          <div className="flex items-center gap-3">
-                            <div className={`p-2 bg-${module.color}-100 dark:bg-${module.color}-900/30 rounded-lg`}>
-                              <IconComponent className={`w-5 h-5 text-${module.color}-600 dark:text-${module.color}-400`} />
+                      <button
+                        key={chip.id}
+                        type="button"
+                        onClick={() => setFilterKind(chip.id)}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors ${
+                          on
+                            ? 'bg-slate-900 text-white border-slate-900 dark:bg-white dark:text-slate-900 dark:border-white'
+                            : 'bg-slate-50 text-slate-600 border-slate-200 dark:bg-slate-900 dark:text-slate-300 dark:border-slate-700'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                        {chip.label}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    disabled={applying}
+                    onClick={handleGrantAllVisible}
+                    className="ml-auto text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-800"
+                  >
+                    Grant visible
+                  </button>
+                </div>
+              </header>
+
+              <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3">
+                {filteredModules.length === 0 ? (
+                  <div className="py-16 text-center text-sm text-slate-500">No modules match</div>
+                ) : (
+                  filteredModules.map((mod) => {
+                    const grantedCount = mod.tabs.filter((t) =>
+                      isTabGranted(selectedRole.id, mod.id, t.id)
+                    ).length;
+                    const isCap = mod.kind === 'capability';
+                    const dot = MODULE_COLOR_CLASSES[mod.color] || 'bg-slate-500';
+                    return (
+                      <div
+                        key={mod.id}
+                        className={`rounded-2xl border p-3.5 ${
+                          isCap
+                            ? 'border-slate-300 bg-gradient-to-br from-slate-50 via-white to-slate-100 dark:from-slate-900 dark:via-slate-950 dark:to-slate-900 dark:border-slate-600'
+                            : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2 mb-2.5">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className={`h-2.5 w-2.5 rounded-full shrink-0 ${dot}`} />
+                              <h3 className="font-semibold text-sm text-slate-900 dark:text-white">
+                                {mod.name}
+                              </h3>
+                              {isCap ? (
+                                <span className="inline-flex items-center gap-1 text-[9px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded bg-slate-800 text-white dark:bg-slate-200 dark:text-slate-900">
+                                  <Lock className="w-2.5 h-2.5" /> Capability
+                                </span>
+                              ) : null}
                             </div>
-                            <div>
-                              <h3 className="font-semibold text-gray-800 dark:text-gray-200">{module.name}</h3>
-                              <p className="text-xs text-gray-500 dark:text-gray-400">
-                                {modulePerms.length} / {ACTIONS.length} permissions granted
-                              </p>
-                            </div>
+                            <p className="text-[11px] text-slate-500 mt-0.5 pl-[18px]">
+                              {mod.description || `${grantedCount}/${mod.tabs.length} pages`}
+                              {!mod.description
+                                ? ''
+                                : ` · ${grantedCount}/${mod.tabs.length} on`}
+                            </p>
                           </div>
-                          <Button
-                            size="sm"
-                            onClick={() => handleSelectAllModule(module.id)}
-                            disabled={!canManagePermissions}
-                            className={`${
-                              allSelected
-                                ? 'bg-red-500 hover:bg-red-600 text-white'
-                                : someSelected
-                                ? 'bg-yellow-500 hover:bg-yellow-600 text-white'
-                                : 'bg-green-500 hover:bg-green-600 text-white'
-                            }`}
-                          >
-                            {allSelected ? (
-                              <><Lock className="w-3 h-3 mr-1" /> Revoke All</>
-                            ) : someSelected ? (
-                              <><AlertCircle className="w-3 h-3 mr-1" /> Grant All</>
-                            ) : (
-                              <><Unlock className="w-3 h-3 mr-1" /> Grant All</>
-                            )}
-                          </Button>
+                          <div className="flex gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleGrantAllModule(mod.id)}
+                              disabled={applying}
+                              className="text-[10px] font-bold px-2 py-1 rounded-lg bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200"
+                            >
+                              All
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleClearModule(mod.id)}
+                              disabled={applying}
+                              className="text-[10px] font-bold px-2 py-1 rounded-lg bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                            >
+                              Clear
+                            </button>
+                          </div>
                         </div>
-                        
-                        <div className="grid grid-cols-4 gap-2">
-                          {ACTIONS.map((action) => {
-                            const hasPermission = modulePerms.includes(action);
-                            
+                        <div className="flex flex-wrap gap-2">
+                          {mod.tabs.map((tab) => {
+                            const on = isTabGranted(selectedRole.id, mod.id, tab.id);
                             return (
                               <button
-                                key={action}
-                                onClick={() => handleTogglePermission(module.id, action)}
-                                disabled={!canManagePermissions}
-                                className={`p-3 rounded-lg text-sm font-medium transition-all flex items-center justify-center gap-1 ${
-                                  hasPermission
-                                    ? 'bg-gradient-to-r from-green-500 to-emerald-500 text-white shadow-md hover:shadow-lg transform hover:scale-105'
-                                    : 'bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-600'
-                                } ${!canManagePermissions ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}`}
+                                key={tab.id}
+                                type="button"
+                                disabled={applying}
+                                title={tab.hint || tab.label}
+                                onClick={() => handleToggleTab(mod.id, tab.id)}
+                                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition-all touch-manipulation ${
+                                  on
+                                    ? isCap
+                                      ? 'bg-slate-800 border-slate-800 text-white shadow-sm dark:bg-slate-100 dark:text-slate-900 dark:border-slate-100'
+                                      : 'bg-emerald-50 border-emerald-500 text-emerald-900 shadow-sm dark:bg-emerald-950/50 dark:text-emerald-200 dark:border-emerald-600'
+                                    : 'bg-white border-slate-200 text-slate-500 hover:border-slate-300 dark:bg-slate-950 dark:border-slate-700 dark:hover:border-slate-500'
+                                }`}
                               >
-                                {hasPermission ? (
-                                  <CheckCircle2 className="w-4 h-4" />
+                                {on ? (
+                                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                                 ) : (
-                                  <XCircle className="w-4 h-4" />
+                                  <XCircle className="w-3.5 h-3.5 shrink-0 opacity-60" />
                                 )}
-                                {action}
+                                <span className="text-left leading-tight">
+                                  {tab.label}
+                                  {tab.hint ? (
+                                    <span className="block text-[9px] font-normal opacity-70 mt-0.5">
+                                      {tab.hint}
+                                    </span>
+                                  ) : null}
+                                </span>
                               </button>
                             );
                           })}
                         </div>
-                      </Card>
+                      </div>
                     );
-                  })}
-                </div>
+                  })
+                )}
               </div>
+
+              <footer className="px-4 py-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 flex-wrap bg-slate-50/80 dark:bg-slate-900/50 rounded-br-xl">
+                <p className="text-[11px] text-slate-500 max-w-[55%]">
+                  Local draft until Apply. Users on this role sync after save. Data Lock controls
+                  account month freeze on ledgers.
+                </p>
+                <div className="flex gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={!isDirty || applying}
+                    onClick={handleDiscard}
+                    className="inline-flex items-center gap-1.5"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Discard
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={!isDirty || applying}
+                    onClick={handleApply}
+                    className="bg-brand-red text-white inline-flex items-center gap-1.5 min-w-[7.5rem] justify-center shadow-sm"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    {applying ? 'Applying…' : 'Apply'}
+                  </Button>
+                </div>
+              </footer>
             </>
           ) : (
-            <div className="flex items-center justify-center h-full">
-              <div className="text-center">
-                <div className="p-6 bg-gray-100 dark:bg-gray-800 rounded-full inline-block mb-4">
-                  <Shield className="w-16 h-16 text-gray-400" />
-                </div>
-                <h3 className="text-xl font-semibold text-gray-700 dark:text-gray-300 mb-2">No Role Selected</h3>
-                <p className="text-gray-500 dark:text-gray-400">Select a role from the left to manage its permissions</p>
-              </div>
+            <div className="flex-1 flex items-center justify-center text-slate-500 text-sm">
+              Select a role to edit grants
             </div>
           )}
-        </div>
+        </section>
       </div>
-
-      {/* Custom Scrollbar Styles */}
-      <style dangerouslySetInnerHTML={{__html: `
-        .custom-scrollbar::-webkit-scrollbar {
-          width: 6px;
-        }
-        .custom-scrollbar::-webkit-scrollbar-track {
-          background: transparent;
-        }
-        .custom-scrollbar::-webkit-scrollbar-thumb {
-          background: rgba(156, 163, 175, 0.5);
-          border-radius: 3px;
-        }
-        .custom-scrollbar::-webkit-scrollbar-thumb:hover {
-          background: rgba(156, 163, 175, 0.7);
-        }
-      `}} />
     </Modal>
   );
 };

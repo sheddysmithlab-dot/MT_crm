@@ -65,7 +65,7 @@ const SettlementDetail = ({ settlement, customer, onClose, onSaved }) => {
 
       // Load existing file or start fresh
       let existing = { settlements: [] };
-      if (window.electron?.fs?.readFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.readFile)) {
         try {
           const raw = await window.electron.fs.readFile('C:/malwa-crm/Data_base/customer/Settlements.json');
           existing = JSON.parse(raw);
@@ -87,7 +87,7 @@ const SettlementDetail = ({ settlement, customer, onClose, onSaved }) => {
       existing.total_amount = existing.settlements.reduce((s, r) => s + (r.amount || 0), 0);
       existing.last_updated = new Date().toISOString();
 
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         await window.electron.fs.writeFile(
           'C:/malwa-crm/Data_base/customer/Settlements.json',
           JSON.stringify(existing, null, 2)
@@ -323,7 +323,7 @@ const SettlementAuditModal = ({ isOpen, onClose }) => {
         last_updated:  new Date().toISOString(),
       };
 
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         await window.electron.fs.writeFile(
           'C:/malwa-crm/Data_base/customer/Settlements.json',
           JSON.stringify(payload, null, 2)
@@ -436,7 +436,7 @@ const SettlementAuditModal = ({ isOpen, onClose }) => {
 
           {/* List */}
           <div className="flex-1 overflow-auto">
-            {loading ? (
+            {loading && !settlements.length ? (
               <div className="flex h-full items-center justify-center">
                 <div className="h-10 w-10 animate-spin rounded-full border-b-2 border-brand-red" />
               </div>

@@ -5,7 +5,6 @@ import { updateInventoryStock } from '@/lib/db';
 const dbOperations = cachedDb;
 import unifiedDataFlowManager from '@/utils/unifiedDataFlowManager.js';
 import unifiedSyncManager from '@/utils/unifiedSyncManager.js';
-import { apiListOrLocal, apiSaveEntity, apiDeleteEntity } from '@/utils/apiEntityStore';
 import { writeDesktopJson } from '@/utils/desktopFileWrite';
 
 const useInventoryStore = create((set, get) => ({
@@ -17,9 +16,7 @@ const useInventoryStore = create((set, get) => ({
 
   fetchCategories: async () => {
     try {
-      const data = await apiListOrLocal('inventory_categories', () =>
-        dbOperations.getAll('inventory_categories')
-      );
+      const data = await dbOperations.getAll('inventory_categories');
       set({ categories: data || [] });
     } catch (error) {
       console.error('Error fetching categories:', error);
@@ -32,7 +29,7 @@ const useInventoryStore = create((set, get) => ({
       const data = await dbOperations.insert('inventory_categories', { name: categoryName });
 
       // Save to backend file
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         try {
           const allCategories = await dbOperations.getAll('inventory_categories');
           await writeDesktopJson(
@@ -61,7 +58,7 @@ const useInventoryStore = create((set, get) => ({
       await dbOperations.update('inventory_categories', categoryId, { name: newName });
 
       // Save to backend file
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         try {
           const allCategories = await dbOperations.getAll('inventory_categories');
           await writeDesktopJson(
@@ -88,7 +85,7 @@ const useInventoryStore = create((set, get) => ({
       await dbOperations.delete('inventory_categories', categoryId);
 
       // Save to backend file
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         try {
           const allCategories = await dbOperations.getAll('inventory_categories');
           await writeDesktopJson(
@@ -112,11 +109,9 @@ const useInventoryStore = create((set, get) => ({
 
   fetchStockItems: async () => {
     try {
-      set({ loading: true });
-      const items = await apiListOrLocal('inventory_items', () => dbOperations.getAll('inventory_items'));
-      const categories = await apiListOrLocal('inventory_categories', () =>
-        dbOperations.getAll('inventory_categories')
-      );
+      set((s) => ({ loading: !(s.stockItems && s.stockItems.length) }));
+      const items = await dbOperations.getAll('inventory_items');
+      const categories = await dbOperations.getAll('inventory_categories');
 
       const itemsWithCategory = (items || []).map(item => {
         const category = (categories || []).find(c => c.id === item.category_id);
@@ -154,7 +149,7 @@ const useInventoryStore = create((set, get) => ({
       const data = await dbOperations.insert('inventory_items', newItem);
 
       // Save to backend file
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         try {
           const allItems = await dbOperations.getAll('inventory_items');
           await writeDesktopJson(
@@ -192,7 +187,7 @@ const useInventoryStore = create((set, get) => ({
       });
 
       // Save to backend file
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         try {
           const allItems = await dbOperations.getAll('inventory_items');
           await writeDesktopJson(
@@ -219,7 +214,7 @@ const useInventoryStore = create((set, get) => ({
       await dbOperations.delete('inventory_items', itemId);
 
       // Save to backend file
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         try {
           const allItems = await dbOperations.getAll('inventory_items');
           await writeDesktopJson(
@@ -282,7 +277,7 @@ const useInventoryStore = create((set, get) => ({
       await updateInventoryStock(movementData.item_id, movementData.movement_type, movementData.quantity);
 
       // Save stock movements and updated items to backend
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         try {
           const allMovements = await dbOperations.getAll('stock_movements');
           await writeDesktopJson(

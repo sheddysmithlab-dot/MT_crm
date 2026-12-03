@@ -1,13 +1,107 @@
 /**
- * Print Helpers for Malwa CRM
- * Shared print functionality that uses the same template/data as PDF export
- * Ensures pixel-parity between Print and PDF output
+ * Print / PDF helpers — always render output in white (default) theme,
+ * regardless of the user's active UI theme (dark / theme-1…5).
  */
+
+export const THEME_DOM_CLASSES = [
+  'dark',
+  'light',
+  'theme-1',
+  'theme-2',
+  'theme-3',
+  'theme-4',
+  'theme-5',
+];
+
+/**
+ * Snapshot current html theme classes and force light / default (no theme-*).
+ * @returns {() => void} restore function
+ */
+export function beginDefaultPrintTheme() {
+  const root = document.documentElement;
+  const snapshot = root.className;
+  THEME_DOM_CLASSES.forEach((c) => root.classList.remove(c));
+  root.classList.add('light');
+  root.setAttribute('data-print-theme', 'default');
+  return () => {
+    root.className = snapshot;
+    root.removeAttribute('data-print-theme');
+  };
+}
+
+/**
+ * Run async work while document is forced to white/default theme.
+ */
+export async function withDefaultPrintTheme(fn) {
+  const restore = beginDefaultPrintTheme();
+  // Let layout/paint settle so html2canvas sees light computed styles
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  try {
+    return await fn();
+  } finally {
+    restore();
+  }
+}
+
+/**
+ * Strip theme classes on a cloned document (html2canvas onclone).
+ */
+export function applyDefaultThemeToClone(clonedDoc) {
+  if (!clonedDoc?.documentElement) return;
+  const html = clonedDoc.documentElement;
+  THEME_DOM_CLASSES.forEach((c) => html.classList.remove(c));
+  html.classList.add('light');
+  if (clonedDoc.body) {
+    clonedDoc.body.style.background = '#ffffff';
+    clonedDoc.body.style.color = '#111827';
+  }
+}
+
+/**
+ * html2canvas wrapper — always white background + light theme on live DOM + clone.
+ */
+export async function html2canvasExport(element, options = {}) {
+  const html2canvas = (await import('html2canvas')).default;
+  const userOnClone = options.onclone;
+
+  return withDefaultPrintTheme(() =>
+    html2canvas(element, {
+      backgroundColor: '#ffffff',
+      useCORS: true,
+      logging: false,
+      ...options,
+      onclone: (clonedDoc, el) => {
+        applyDefaultThemeToClone(clonedDoc);
+        if (typeof userOnClone === 'function') {
+          userOnClone(clonedDoc, el);
+        }
+      },
+    })
+  );
+}
+
+/**
+ * Browser print — keep light theme until afterprint.
+ */
+export function printPageDefaultTheme() {
+  const restore = beginDefaultPrintTheme();
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    window.removeEventListener('afterprint', finish);
+    restore();
+  };
+  window.addEventListener('afterprint', finish);
+  window.print();
+  // Safety if afterprint never fires (some browsers)
+  setTimeout(finish, 120000);
+}
 
 /**
  * Open print preview using the same template as PDF export
  * Works in both Web (iframe method) and Electron (native print dialog)
- * 
+ *
  * @param {Object} options - Print configuration
  * @param {string} options.elementId - ID of the element to print (same as PDF template)
  * @param {string} options.title - Document title for print job
@@ -18,56 +112,46 @@ export const openPrintPreview = ({
   elementId,
   title = 'Print Document',
   pageSetup = { size: 'A4', orientation: 'portrait', margins: '10mm' },
-  printBackground = true
+  printBackground = true,
 }) => {
   const element = document.getElementById(elementId);
-  
+
   if (!element) {
     console.error(`Print element not found: ${elementId}`);
     return false;
   }
 
-  // Check if Electron environment with native print support
   if (window.electron?.print) {
     return printWithElectron(element, { title, pageSetup, printBackground });
   }
-  
-  // Web fallback: use iframe method
+
   return printWithIframe(element, { title, pageSetup, printBackground });
 };
 
-/**
- * Electron native print dialog
- * Uses Electron's built-in print API with proper page setup
- */
 const printWithElectron = (element, { title, pageSetup, printBackground }) => {
   try {
     const content = element.innerHTML;
-    
-    // Send print request to Electron main process
+
     window.electron.print.preview(content, {
       title,
       pageSize: pageSetup.size,
       orientation: pageSetup.orientation,
       printBackground,
-      margins: pageSetup.margins
+      margins: pageSetup.margins,
     });
-    
+
     return true;
   } catch (error) {
     console.error('Electron print failed:', error);
-    // Fallback to iframe method
     return printWithIframe(element, { title, pageSetup, printBackground });
   }
 };
 
 /**
- * Web print using hidden iframe
- * Creates a temporary iframe with the content and triggers browser print
+ * Web print using hidden iframe — always white page (no app theme classes).
  */
 const printWithIframe = (element, { title, pageSetup, printBackground }) => {
   try {
-    // Create hidden iframe
     const iframe = document.createElement('iframe');
     iframe.style.position = 'fixed';
     iframe.style.right = '0';
@@ -78,98 +162,69 @@ const printWithIframe = (element, { title, pageSetup, printBackground }) => {
     document.body.appendChild(iframe);
 
     const iframeDoc = iframe.contentWindow.document;
-    
-    // Write content to iframe with print styles
+
+    // Copy styles but strip dark/theme selectors so output stays white default
+    const cssText = Array.from(document.styleSheets)
+      .map((sheet) => {
+        try {
+          return Array.from(sheet.cssRules)
+            .map((rule) => rule.cssText)
+            .join('\n');
+        } catch {
+          return '';
+        }
+      })
+      .join('\n');
+
     iframeDoc.open();
     iframeDoc.write(`
       <!DOCTYPE html>
-      <html>
+      <html class="light">
         <head>
           <title>${title}</title>
           <style>
-            /* Base print styles */
-            * {
-              margin: 0;
-              padding: 0;
-              box-sizing: border-box;
-            }
-            
-            body {
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            html, body {
               font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-              color: #000;
-              background: #fff;
+              color: #111827 !important;
+              background: #ffffff !important;
               -webkit-print-color-adjust: exact;
               print-color-adjust: exact;
               padding: 6mm 8mm;
             }
-
-            /* Page setup matching PDF */
             @page {
               size: ${pageSetup.size} ${pageSetup.orientation};
               margin: ${pageSetup.margins};
             }
-            
-            /* Ensure backgrounds print */
             @media print {
               * {
                 -webkit-print-color-adjust: exact !important;
                 print-color-adjust: exact !important;
               }
-              
-              /* Hide non-printable elements */
-              button, .no-print {
-                display: none !important;
-              }
-              
-              /* Prevent page breaks inside elements */
+              button, .no-print { display: none !important; }
               .no-break, .print-card, .invoice-item, tr {
                 page-break-inside: avoid;
                 break-inside: avoid;
               }
-              
-              /* Table handling */
-              table {
-                page-break-inside: auto;
-              }
-              
-              thead {
-                display: table-header-group;
-              }
-              
-              tfoot {
-                display: table-footer-group;
-              }
+              table { page-break-inside: auto; }
+              thead { display: table-header-group; }
+              tfoot { display: table-footer-group; }
             }
-            
-            /* Copy all inline styles from parent document */
-            ${Array.from(document.styleSheets)
-              .map(sheet => {
-                try {
-                  return Array.from(sheet.cssRules)
-                    .map(rule => rule.cssText)
-                    .join('\n');
-                } catch (e) {
-                  return '';
-                }
-              })
-              .join('\n')}
+            ${cssText}
           </style>
         </head>
-        <body>
+        <body class="light bg-white text-gray-900">
           ${element.innerHTML}
         </body>
       </html>
     `);
     iframeDoc.close();
 
-    // Wait for iframe to load, then print
     iframe.onload = () => {
       setTimeout(() => {
         try {
           iframe.contentWindow.focus();
           iframe.contentWindow.print();
-          
-          // Cleanup after print dialog closes
           setTimeout(() => {
             document.body.removeChild(iframe);
           }, 1000);
@@ -187,15 +242,8 @@ const printWithIframe = (element, { title, pageSetup, printBackground }) => {
   }
 };
 
-/**
- * Keyboard shortcut handler for Ctrl/Cmd+P
- * Maps to print preview for printable pages
- * 
- * @param {Function} printHandler - The print handler function to call
- */
 export const setupPrintShortcut = (printHandler) => {
   const handleKeyDown = (e) => {
-    // Check for Ctrl+P (Windows/Linux) or Cmd+P (Mac)
     if ((e.ctrlKey || e.metaKey) && e.key === 'p') {
       e.preventDefault();
       printHandler();
@@ -203,50 +251,44 @@ export const setupPrintShortcut = (printHandler) => {
   };
 
   document.addEventListener('keydown', handleKeyDown);
-  
-  // Return cleanup function
   return () => {
     document.removeEventListener('keydown', handleKeyDown);
   };
 };
 
-/**
- * Utility to check if print is supported
- */
-export const isPrintSupported = () => {
-  return typeof window !== 'undefined' && 
-         (window.electron?.print || window.print);
-};
+export const isPrintSupported = () =>
+  typeof window !== 'undefined' && (window.electron?.print || window.print);
 
-/**
- * Print configuration presets for common document types
- */
 export const PRINT_PRESETS = {
   invoice: {
     pageSetup: { size: 'A4', orientation: 'portrait', margins: '12mm' },
-    printBackground: true
+    printBackground: true,
   },
   estimate: {
     pageSetup: { size: 'A4', orientation: 'portrait', margins: '12mm' },
-    printBackground: true
+    printBackground: true,
   },
   jobSheet: {
     pageSetup: { size: 'A4', orientation: 'portrait', margins: '12mm' },
-    printBackground: true
+    printBackground: true,
   },
   ledger: {
     pageSetup: { size: 'A4', orientation: 'portrait', margins: '15mm' },
-    printBackground: true
+    printBackground: true,
   },
   report: {
     pageSetup: { size: 'A4', orientation: 'landscape', margins: '10mm' },
-    printBackground: true
-  }
+    printBackground: true,
+  },
 };
 
 export default {
   openPrintPreview,
   setupPrintShortcut,
   isPrintSupported,
-  PRINT_PRESETS
+  PRINT_PRESETS,
+  html2canvasExport,
+  withDefaultPrintTheme,
+  printPageDefaultTheme,
+  beginDefaultPrintTheme,
 };

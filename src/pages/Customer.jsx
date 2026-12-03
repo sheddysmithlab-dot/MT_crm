@@ -1,15 +1,19 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import TabbedPage from '@/components/TabbedPage';
 import CustomerDetailsTab from './customer/CustomerDetailsTab';
 import CustomerLedgerTab from './customer/CustomerLedgerTab';
 import LeadsTab from './customer/LeadsTab';
 import OverallCreditLedgerTab from './customer/OverallCreditLedgerTab';
+import { createWhatsAppDataTab } from './whatsapp/WhatsAppDataTab';
 import Button from '@/components/ui/Button';
 import { PlusCircle } from 'lucide-react';
 import Modal from '@/components/ui/Modal';
 import useCustomerStore from '@/store/customerStore';
 import { toast } from 'sonner';
 import { validatePhoneInput, validateGSTInput, handlePaymentFocus, handlePaymentBlur, validateDecimalInput, validateVehicleInput } from '@/utils/inputValidation';
+import { usePageAccess } from '@/hooks/usePageAccess';
+
+const CustomerWhatsAppDataTab = createWhatsAppDataTab('Customer', 'Customer');
 
 const CustomerForm = ({ onSave, onCancel }) => {
     const [formData, setFormData] = useState({
@@ -237,20 +241,31 @@ const CustomerForm = ({ onSave, onCancel }) => {
     );
 };
 
-const tabs = [
-  { id: 'details', label: 'Customer Details', component: CustomerDetailsTab },
-  { id: 'leads', label: 'Leads', component: LeadsTab },
-  { id: 'ledger', label: 'Customer Ledger', component: CustomerLedgerTab },
-  { id: 'overall-credit-ledger', label: 'Overall Credit Ledger', component: OverallCreditLedgerTab },
+const ALL_CUSTOMER_TABS = [
+  { id: 'details', label: 'Customer Details', component: CustomerDetailsTab, accessKey: 'customerDetailsTab' },
+  { id: 'leads', label: 'Leads', component: LeadsTab, accessKey: 'leadsTab' },
+  { id: 'ledger', label: 'Customer Ledger', component: CustomerLedgerTab, accessKey: 'customerLedgerTab' },
+  { id: 'overall-credit-ledger', label: 'Overall Credit Ledger', component: OverallCreditLedgerTab, accessKey: 'overallCreditLedgerTab' },
+  { id: 'whatsapp-data', label: 'Source Data', component: CustomerWhatsAppDataTab, accessKey: 'whatsAppData' },
 ];
 
 const Customer = () => {
     const [isModalOpen, setIsModalOpen] = useState(false);
     const { addCustomer, fetchCustomers } = useCustomerStore();
+    const { hasAccess, loading: accessLoading } = usePageAccess();
 
     useEffect(() => {
         fetchCustomers();
     }, []);
+
+    const tabs = useMemo(() => {
+      // Stage 1: always show WhatsApp Data when customer module is open
+      return ALL_CUSTOMER_TABS.filter(
+        (t) => t.id === 'whatsapp-data' || hasAccess('customer', t.accessKey)
+      );
+    }, [hasAccess, accessLoading]);
+
+    const canAddCustomer = hasAccess('customer', 'addCustomer');
 
     const handleSave = async (data) => {
         try {
@@ -264,16 +279,35 @@ const Customer = () => {
             toast.error("Failed to add customer: " + error.message);
         }
     };
-    const headerActions = (
-        <Button onClick={() => setIsModalOpen(true)}><PlusCircle className="h-4 w-4 mr-2" />Add Customer</Button>
-    );
+    const headerActions = (activeTab) => {
+        if (activeTab === 'leads') {
+            return (
+                <Button onClick={() => window.dispatchEvent(new CustomEvent('crm:open-add-lead'))}>
+                    <PlusCircle className="h-4 w-4 mr-2" />Add New Leads
+                </Button>
+            );
+        }
+        if (activeTab === 'ledger') {
+            return (
+                <Button onClick={() => window.dispatchEvent(new CustomEvent('crm:open-add-ledger'))}>
+                    <PlusCircle className="h-4 w-4 mr-2" />Add New Ledger
+                </Button>
+            );
+        }
+        if (activeTab === 'overall-credit-ledger') return null;
+        return canAddCustomer ? (
+            <Button onClick={() => setIsModalOpen(true)}>
+                <PlusCircle className="h-4 w-4 mr-2" />Add Customer
+            </Button>
+        ) : null;
+    };
 
     return (
         <>
             <Modal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} title="Add New Customer">
                 <CustomerForm onSave={handleSave} onCancel={() => setIsModalOpen(false)} />
             </Modal>
-            <TabbedPage tabs={tabs} title="Customer Management" headerActions={headerActions} />
+            <TabbedPage tabs={tabs.length ? tabs : ALL_CUSTOMER_TABS} title="Customer Management" headerActions={headerActions} />
         </>
     );
 };

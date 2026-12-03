@@ -12,6 +12,7 @@
  * - Clean error handling and logging
  */
 
+import { LEGACY_C_DRIVE_SYNC_ENABLED } from '@/utils/disableLegacyCDriveSync';
 import windowsInstallationManager from './windowsInstallationManager.js';
 import { dbOperations } from '@/lib/db.js';
 import writeBehindCache from './writeBehindCacheManager.js';
@@ -72,9 +73,9 @@ class UnifiedSyncManager {
       'labour', 'suppliers', 'vendors'
     ];
     
-    // Setup event listeners
+    // Setup event listeners only — init is explicit / single-flight
     this.setupEventListeners();
-    this.initialize();
+    this._initPromise = null;
   }
 
   // ===========================================
@@ -82,9 +83,34 @@ class UnifiedSyncManager {
   // ===========================================
 
   async initialize() {
+    // Single-flight: constructor + App + module boot used to triple-init and
+    // scan every Dexie store twice (StrictMode) — freezes web startup.
+    if (this.isInitialized) {
+      return { success: true, skipped: true };
+    }
+    if (this._initPromise) {
+      return this._initPromise;
+    }
+
+    this._initPromise = this._initializeInner();
+    try {
+      return await this._initPromise;
+    } finally {
+      this._initPromise = null;
+    }
+  }
+
+  async _initializeInner() {
     let initializationErrors = [];
     
     try {
+      // Web API mode: no desktop install / no 45-store memory scan / no 30s job poller.
+      // MySQL sync is handled by apiDbBridge + webSyncQueue.
+      if (!LEGACY_C_DRIVE_SYNC_ENABLED || !this.isElectron) {
+        this.isInitialized = true;
+        return { success: true, mode: 'web', reason: 'c-drive-sync-disabled' };
+      }
+
       console.log('🚀 Initializing Unified Sync Manager (MERGED VERSION)...');
       
       // STEP 1: Windows Installation Setup (PRIORITY)
@@ -439,7 +465,7 @@ class UnifiedSyncManager {
    * Memory-focused backup without file system errors
    */
   async backupToFileSystem() {
-    if (!this.isElectron) {
+    if (!LEGACY_C_DRIVE_SYNC_ENABLED || !this.isElectron) {
       console.warn('⚠️ File system backup not available in browser mode');
       return false;
     }
@@ -487,7 +513,7 @@ class UnifiedSyncManager {
   }
 
   async restoreFromFileSystem() {
-    if (!this.isElectron) {
+    if (!LEGACY_C_DRIVE_SYNC_ENABLED || !this.isElectron) {
       console.log('📱 Browser mode - restore not available');
       return false;
     }
@@ -1308,10 +1334,12 @@ class UnifiedSyncManager {
 // Create singleton instance
 const unifiedSyncManager = new UnifiedSyncManager();
 
-// Auto-initialize with error handling
-unifiedSyncManager.initialize().catch(error => {
-  console.error('🚨 [UNIFIED-SYNC-MERGED] Auto-initialization failed:', error);
-});
+// Desktop only — web uses FastAPI / webSyncQueue (skips heavy store scan)
+if (LEGACY_C_DRIVE_SYNC_ENABLED && typeof window !== 'undefined' && window.electron) {
+  unifiedSyncManager.initialize().catch((error) => {
+    console.error('🚨 [UNIFIED-SYNC-MERGED] Auto-initialization failed:', error);
+  });
+}
 
 // Expose to window for debugging (MERGED VERSION)
 if (typeof window !== 'undefined') {
@@ -1356,30 +1384,6 @@ if (typeof window !== 'undefined') {
     cacheEnabled: true,
     uploadInterval: '8-hours'
   };
-
-  console.log('🔧 [UNIFIED-SYNC-MERGED] Unified Sync Manager loaded with Write-Behind Cache!');
-  console.log('📋 Available commands:');
-  console.log('  Status & Info:');
-  console.log('    • window.unifiedSync.status() - Get sync status');
-  console.log('    • window.unifiedSync.enhancedStatus() - Get enhanced status');
-  console.log('    • window.unifiedSync.stats() - Get queue statistics');
-  console.log('    • window.unifiedSync.info() - Get sync information');
-  console.log('    • window.unifiedSync.diagnostics() - Get diagnostics');
-  console.log('    • window.unifiedSync.health() - Perform health check');
-  console.log('  Cache Operations:');
-  console.log('    • window.unifiedSync.cacheStatus() - Get cache status');
-  console.log('    • window.unifiedSync.cacheStats() - Get cache statistics');
-  console.log('    • window.unifiedSync.cacheUpload() - Trigger cache upload');
-  console.log('  Manual Operations:');
-  console.log('    • window.unifiedSync.sync() - Manual full sync');
-  console.log('    • window.unifiedSync.backup() - Manual backup');
-  console.log('    • window.unifiedSync.restore() - Manual restore');
-  console.log('    • window.unifiedSync.restoreFromPath() - Restore from C:/malwa-crm');
-  console.log('  Control:');
-  console.log('    • window.unifiedSync.start() - Start/reinitialize');
-  console.log('    • window.unifiedSync.stop() - Stop and cleanup');
-  console.log('    • window.unifiedSync.reset() - Reset sync state');
-  console.log('  🆕 MERGED VERSION WITH WRITE-BEHIND CACHE - 8 hour upload interval');
 }
 
 export default unifiedSyncManager;

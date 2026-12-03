@@ -24,6 +24,7 @@ import {
   ClipboardList,
 } from 'lucide-react';
 import { dbOperations } from '@/lib/db';
+import { getFinalSettledAmount } from '@/utils/settledAmount';
 
 const MovementTracking = ({ dateRange }) => {
   const [loading, setLoading] = useState(true);
@@ -213,7 +214,7 @@ const MovementTracking = ({ dateRange }) => {
             employeeId: empId,
             employeeName: getEmployeeName(empId),
             status: ch.status || 'Issued',
-            amount: parseFloat(ch.total_amount || ch.grand_total || 0),
+            amount: getFinalSettledAmount(ch),
             data: ch,
           });
         });
@@ -240,7 +241,7 @@ const MovementTracking = ({ dateRange }) => {
             employeeId: empId,
             employeeName: getEmployeeName(empId),
             status: inv.status || 'Pending',
-            amount: parseFloat(inv.total_amount || inv.grand_total || 0),
+            amount: getFinalSettledAmount(inv),
             paymentReceived: parseFloat(inv.payment_received || 0),
             balanceDue: parseFloat(inv.balance_due || 0),
             data: inv,

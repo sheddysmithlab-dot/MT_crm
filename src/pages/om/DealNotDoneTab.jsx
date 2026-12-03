@@ -1,10 +1,11 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { RefreshCw, Search, Car, CheckCircle2, Clock, Printer } from 'lucide-react';
+import { RefreshCw, Search, Car, CheckCircle2, Clock, Printer, Trash2 } from 'lucide-react';
 import { dbOperations } from '@/lib/db';
 import { normalizeAssignedManager } from '@/utils/jobAssignment';
 import { toast } from 'sonner';
-import html2canvas from 'html2canvas';
+import { html2canvasExport } from '@/utils/printHelpers';
 import useCompanyStore from '@/store/companyStore';
+import SendForApprovalButton from '@/components/approvals/SendForApprovalButton';
 
 const PARKING_RATE = 200; // ₹ per day
 
@@ -20,6 +21,8 @@ const fmt = (d) => {
   try { return new Date(d).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }); }
   catch { return d; }
 };
+
+const isParked = (r) => (r.parking_status || 'parking') !== 'delivered';
 
 const fmtINR = (v) =>
   `₹${(Number(v) || 0).toLocaleString('en-IN', { minimumFractionDigits: 0 })}`;
@@ -83,14 +86,23 @@ const DealNotDoneTab = () => {
   const [filterStatus, setFilterStatus] = useState('parking'); // 'all' | 'parking' | 'delivered'
   const [selected, setSelected]       = useState(null);   // record open in modal
   const [pngSaving, setPngSaving]     = useState(false);
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
+  const [bulkOpen, setBulkOpen]       = useState(false);
+  const [bulkSaving, setBulkSaving]   = useState(false);
+  const [bulkProgress, setBulkProgress] = useState('');
   const receiptRef = useRef(null);
+  const selectAllRef = useRef(null);
   const company = useCompanyStore((s) => s.companyDetails?.name || '');
 
   const loadRecords = async () => {
     setLoading(true);
     try {
       const data = await dbOperations.getAll('sell_challans');
-      setAllRecords((data || []).sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0)));
+      setAllRecords(
+        (data || [])
+          .filter((r) => !r.parking_hidden)
+          .sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0))
+      );
     } catch (e) {
       console.error(e);
       toast.error('Failed to load parking records');
@@ -116,6 +128,133 @@ const DealNotDoneTab = () => {
     return list;
   }, [allRecords, filterStatus, search]);
 
+  const selectableRecords = records;
+
+  const selectedRecords = useMemo(
+    () => allRecords.filter((r) => isParked(r) && selectedIds.has(String(r.id))),
+    [allRecords, selectedIds]
+  );
+
+  const selectedDelivered = useMemo(
+    () => allRecords.filter((r) => !isParked(r) && selectedIds.has(String(r.id))),
+    [allRecords, selectedIds]
+  );
+
+  const visibleSelectedCount = selectableRecords.filter((r) => selectedIds.has(String(r.id))).length;
+  const allVisibleSelected = selectableRecords.length > 0 && visibleSelectedCount === selectableRecords.length;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = visibleSelectedCount > 0 && !allVisibleSelected;
+    }
+  }, [visibleSelectedCount, allVisibleSelected]);
+
+  const toggleRow = (id) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      const key = String(id);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const toggleAllVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) selectableRecords.forEach((r) => next.delete(String(r.id)));
+      else selectableRecords.forEach((r) => next.add(String(r.id)));
+      return next;
+    });
+  };
+
+  const bulkTotalCharge = selectedRecords.reduce(
+    (sum, r) => sum + calcDays(r.date || r.created_at) * PARKING_RATE,
+    0
+  );
+
+  const handleBulkConfirm = async () => {
+    if (selectedRecords.length === 0) return;
+    setBulkSaving(true);
+    const deliveryDate = new Date().toISOString().split('T')[0];
+    const failed = [];
+    const delivered = [];
+    try {
+      for (let i = 0; i < selectedRecords.length; i += 1) {
+        const r = selectedRecords[i];
+        setBulkProgress(`${i + 1} / ${selectedRecords.length}`);
+        try {
+          await dbOperations.update('sell_challans', r.id, {
+            parking_status: 'delivered',
+            delivery_date: deliveryDate,
+          });
+          delivered.push(String(r.id));
+        } catch (e) {
+          console.error('[Parking] bulk deliver failed', r.id, e);
+          failed.push(r.vehicle_no || r.challan_no || r.id);
+        }
+      }
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        delivered.forEach((id) => next.delete(id));
+        return next;
+      });
+      if (failed.length > 0) {
+        toast.error(`${failed.length} vehicle(s) deliver nahi hue: ${failed.slice(0, 5).join(', ')}${failed.length > 5 ? '…' : ''}`);
+      }
+      if (delivered.length > 0) {
+        toast.success(`${delivered.length} vehicle${delivered.length !== 1 ? 's' : ''} marked as Delivered`);
+      }
+      if (failed.length === 0) setBulkOpen(false);
+      await loadRecords();
+    } finally {
+      setBulkSaving(false);
+      setBulkProgress('');
+    }
+  };
+
+  // Hides delivered rows from this tab only; the challan itself stays in the CRM
+  const handleBulkRemove = async () => {
+    if (selectedDelivered.length === 0) return;
+    const ok = window.confirm(
+      `${selectedDelivered.length} delivered vehicle${selectedDelivered.length !== 1 ? 's' : ''} ko Parking list se hata dein?\n\n` +
+      'Challan / labour bill CRM mein safe rahega — sirf Parking Status se hatega.'
+    );
+    if (!ok) return;
+    setBulkSaving(true);
+    const removed = [];
+    const failed = [];
+    const hiddenAt = new Date().toISOString();
+    try {
+      for (let i = 0; i < selectedDelivered.length; i += 1) {
+        const r = selectedDelivered[i];
+        setBulkProgress(`${i + 1} / ${selectedDelivered.length}`);
+        try {
+          await dbOperations.update('sell_challans', r.id, { parking_hidden: true, parking_hidden_at: hiddenAt });
+          removed.push(String(r.id));
+        } catch (e) {
+          console.error('[Parking] remove failed', r.id, e);
+          failed.push(r.vehicle_no || r.challan_no || r.id);
+        }
+      }
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        removed.forEach((id) => next.delete(id));
+        return next;
+      });
+      if (failed.length > 0) {
+        toast.error(`${failed.length} vehicle(s) hate nahi: ${failed.slice(0, 5).join(', ')}${failed.length > 5 ? '…' : ''}`);
+      }
+      if (removed.length > 0) {
+        toast.success(`${removed.length} vehicle${removed.length !== 1 ? 's' : ''} Parking list se hata diye`);
+      }
+      await loadRecords();
+    } finally {
+      setBulkSaving(false);
+      setBulkProgress('');
+    }
+  };
+
   // Days & charge for the currently open modal record
   const modalDays   = selected ? calcDays(selected.date || selected.created_at) : 0;
   const modalCharge = modalDays * PARKING_RATE;
@@ -124,8 +263,10 @@ const DealNotDoneTab = () => {
     if (!receiptRef.current) return;
     setPngSaving(true);
     try {
-      const canvas = await html2canvas(receiptRef.current, {
-        scale: 2, backgroundColor: '#ffffff', useCORS: true,
+      const canvas = await html2canvasExport(receiptRef.current, {
+        scale: 2,
+        backgroundColor: '#ffffff',
+        useCORS: true,
       });
       const link = document.createElement('a');
       link.download = `parking-receipt-${selected.vehicle_no || selected.id}.png`;
@@ -197,9 +338,46 @@ const DealNotDoneTab = () => {
           <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
         </button>
 
-        <span className="ml-auto text-sm text-gray-500 dark:text-gray-400">
-          {records.length} vehicle{records.length !== 1 ? 's' : ''}
-        </span>
+        <div className="ml-auto flex items-center gap-3">
+          {(selectedRecords.length > 0 || selectedDelivered.length > 0) && (
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              disabled={bulkSaving}
+              className="px-2 py-1.5 rounded-md text-xs font-medium text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700"
+            >
+              Clear selection
+            </button>
+          )}
+          {selectedRecords.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setBulkOpen(true)}
+              disabled={bulkSaving}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition-colors disabled:opacity-60"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              Deliver Selected ({selectedRecords.length})
+            </button>
+          )}
+          {selectedDelivered.length > 0 && (
+            <button
+              type="button"
+              onClick={handleBulkRemove}
+              disabled={bulkSaving}
+              title="Sirf Parking list se hatega — challan CRM mein safe rahega"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-600 text-white hover:bg-red-700 transition-colors disabled:opacity-60"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              {bulkSaving && !bulkOpen && bulkProgress
+                ? `Removing ${bulkProgress}`
+                : `Delete Selected (${selectedDelivered.length})`}
+            </button>
+          )}
+          <span className="text-sm text-gray-500 dark:text-gray-400">
+            {records.length} vehicle{records.length !== 1 ? 's' : ''}
+          </span>
+        </div>
       </div>
 
       {/* ── Table ── */}
@@ -214,14 +392,27 @@ const DealNotDoneTab = () => {
                     ['Days Parked', 'Parking Charge', 'Status', 'Action'].includes(h) ? 'text-center' : 'text-left'
                   }`}
                 >
-                  {h}
+                  {h === 'Action' ? (
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                      <input
+                        ref={selectAllRef}
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        onChange={toggleAllVisible}
+                        disabled={loading || selectableRecords.length === 0}
+                        title="Select all"
+                        className="h-3.5 w-3.5 cursor-pointer accent-emerald-600"
+                      />
+                      {h}
+                    </label>
+                  ) : h}
                 </th>
               ))}
             </tr>
           </thead>
 
           <tbody className="bg-white dark:bg-dark-card divide-y divide-gray-100 dark:divide-gray-700">
-            {loading ? (
+            {loading && !allRecords.length ? (
               <tr>
                 <td colSpan={10} className="py-16 text-center">
                   <RefreshCw className="w-8 h-8 animate-spin opacity-40 mx-auto mb-2 text-gray-400" />
@@ -244,9 +435,17 @@ const DealNotDoneTab = () => {
                   isDelivered ? r.delivery_date : null,
                 );
                 const charge = d * PARKING_RATE;
+                const isChecked = selectedIds.has(String(r.id));
 
                 return (
-                  <tr key={r.id} className="hover:bg-gray-50 dark:hover:bg-gray-800/50 transition-colors">
+                  <tr
+                    key={r.id}
+                    className={`transition-colors ${
+                      isChecked
+                        ? isDelivered ? 'bg-red-50 dark:bg-red-900/20' : 'bg-emerald-50 dark:bg-emerald-900/20'
+                        : 'hover:bg-gray-50 dark:hover:bg-gray-800/50'
+                    }`}
+                  >
                     <td className="px-4 py-1.5 text-gray-400 text-xs">{idx + 1}</td>
                     <td className="px-4 py-1.5 text-gray-600 dark:text-gray-400 whitespace-nowrap">{fmt(r.date)}</td>
                     <td className="px-4 py-1.5 font-semibold text-gray-900 dark:text-white whitespace-nowrap">
@@ -303,16 +502,34 @@ const DealNotDoneTab = () => {
                     {/* Action */}
                     <td className="px-4 py-1.5 text-center">
                       {isDelivered ? (
-                        <span className="text-xs text-gray-400 dark:text-gray-500">
-                          {fmt(r.delivery_date)}
-                        </span>
+                        <div className="inline-flex items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleRow(r.id)}
+                            title="Select to remove from Parking list"
+                            className="h-3.5 w-3.5 cursor-pointer accent-red-600"
+                          />
+                          <span className="text-xs text-gray-400 dark:text-gray-500 whitespace-nowrap">
+                            {fmt(r.delivery_date)}
+                          </span>
+                        </div>
                       ) : (
-                        <button
-                          onClick={() => setSelected(r)}
-                          className="px-3 py-1 rounded-lg text-xs font-semibold bg-brand-red text-white hover:bg-red-700 transition-colors"
-                        >
-                          Deliver
-                        </button>
+                        <div className="inline-flex items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleRow(r.id)}
+                            title="Select for bulk delivery"
+                            className="h-3.5 w-3.5 cursor-pointer accent-emerald-600"
+                          />
+                          <button
+                            onClick={() => setSelected(r)}
+                            className="px-3 py-1 rounded-lg text-xs font-semibold bg-brand-red text-white hover:bg-red-700 transition-colors"
+                          >
+                            Deliver
+                          </button>
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -338,7 +555,7 @@ const DealNotDoneTab = () => {
             />
 
             {/* Action buttons */}
-            <div className="flex gap-3 px-6 py-4 border-t border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/60">
+            <div className="flex flex-wrap gap-3 px-6 py-4 border-t border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/60">
               {/* Save PNG */}
               <button
                 onClick={handleSavePng}
@@ -348,6 +565,23 @@ const DealNotDoneTab = () => {
                 <Printer className="w-4 h-4" />
                 {pngSaving ? 'Saving…' : 'Save PNG'}
               </button>
+
+              <SendForApprovalButton
+                className="flex-1"
+                buildPayload={() => ({
+                  request_type: 'om_parking',
+                  subject: `Parking delivery · ${selected?.vehicle_no || selected?.reg_no || ''}`.trim(),
+                  vehicle_no: selected?.vehicle_no || selected?.reg_no || '',
+                  party_name: selected?.customer_name || selected?.party_name || '',
+                  amount: modalCharge,
+                  message: `Parking / deal-not-done delivery approval.\nVehicle: ${selected?.vehicle_no || selected?.reg_no || '—'}\nDays: ${modalDays}\nCharge: ₹${Number(modalCharge || 0).toLocaleString('en-IN')}`,
+                  data_json: {
+                    days: modalDays,
+                    charge: modalCharge,
+                    recordId: selected?.id || null,
+                  },
+                })}
+              />
 
               {/* Confirm Delivery */}
               <button
@@ -362,6 +596,65 @@ const DealNotDoneTab = () => {
               <button
                 onClick={() => setSelected(null)}
                 className="flex-1 py-2.5 rounded-xl border border-gray-300 dark:border-gray-600 text-sm font-semibold text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Bulk Delivery Modal ── */}
+      {bulkOpen && selectedRecords.length > 0 && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+          <div className="bg-white dark:bg-dark-card rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden">
+            <div className="px-6 py-4 border-b border-gray-200 dark:border-gray-700">
+              <h2 className="text-base font-bold text-gray-900 dark:text-white">
+                Deliver {selectedRecords.length} Vehicle{selectedRecords.length !== 1 ? 's' : ''}
+              </h2>
+              <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                Date of Delivery: {fmt(new Date().toISOString().split('T')[0])}
+              </p>
+            </div>
+
+            <div className="px-6 py-4 space-y-3">
+              <div className="max-h-64 overflow-y-auto rounded-lg border border-gray-200 dark:border-gray-700 divide-y divide-gray-100 dark:divide-gray-700">
+                {selectedRecords.map((r) => {
+                  const d = calcDays(r.date || r.created_at);
+                  return (
+                    <div key={r.id} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
+                      <div className="min-w-0">
+                        <p className="font-semibold text-gray-900 dark:text-white truncate">{r.vehicle_no || '—'}</p>
+                        <p className="text-gray-500 dark:text-gray-400 truncate">{r.party_name || r.customer_name || '—'}</p>
+                      </div>
+                      <div className="shrink-0 text-right">
+                        <p className="text-gray-500 dark:text-gray-400">{d} day{d !== 1 ? 's' : ''}</p>
+                        <p className="font-semibold text-red-600 dark:text-red-400">{fmtINR(d * PARKING_RATE)}</p>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center justify-between rounded-lg bg-gray-50 dark:bg-gray-800 px-3 py-2">
+                <span className="text-sm font-semibold text-gray-700 dark:text-gray-200">Total Parking Charge</span>
+                <span className="text-lg font-extrabold text-red-600 dark:text-red-400">{fmtINR(bulkTotalCharge)}</span>
+              </div>
+            </div>
+
+            <div className="flex gap-3 px-6 py-4 border-t border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/60">
+              <button
+                onClick={handleBulkConfirm}
+                disabled={bulkSaving}
+                className="flex-1 flex items-center justify-center gap-2 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold transition-colors disabled:opacity-60"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                {bulkSaving ? `Delivering ${bulkProgress}` : `Confirm Delivery (${selectedRecords.length})`}
+              </button>
+              <button
+                onClick={() => setBulkOpen(false)}
+                disabled={bulkSaving}
+                className="flex-1 py-2.5 rounded-xl border border-gray-300 dark:border-gray-600 text-sm font-semibold text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors disabled:opacity-60"
               >
                 Cancel
               </button>

@@ -1,12 +1,11 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useMemo } from 'react';
 import { NavLink, useNavigate, useLocation } from 'react-router-dom';
-import { LayoutDashboard, ChevronDown, LogOut, Settings, Truck, Users, Building, HardHat, Package, Warehouse, Landmark, BarChart, ClipboardList, Wrench } from 'lucide-react';
+import { LayoutDashboard, LogOut, Settings, Truck, Users, Building, HardHat, Package, Warehouse, Landmark, BarChart, ClipboardList, Wrench, Mail } from 'lucide-react';
 import { useAuthStore } from '@/store/authManagementStore';
 import { usePermissionStore } from '@/store/authManagementStore';
 import { useUiStore } from '@/store/appStateStore';
 import useCompanyStore from '@/store/companyStore';
 import { usePageAccess } from '@/hooks/usePageAccess';
-import { AnimatePresence, motion } from 'framer-motion';
 import ConfirmModal from './ui/ConfirmModal';
 
 const sidebarNavItems = [
@@ -18,7 +17,15 @@ const sidebarNavItems = [
       { title: "Labour Bill", href: "/jobs?step=chalan", subPageKey: 'chalanStep' },
       { title: "Invoice", href: "/jobs?step=invoice", subPageKey: 'invoiceStep' },
   ]},
-  { title: "O&M", href: "/om", icon: Wrench, permission: 'OM_VIEW', pageKey: 'om' },
+  { title: "O&M", href: "/om", icon: Wrench, permission: 'OM_VIEW', pageKey: 'om', children: [
+      { title: "Overall", href: "/om?tab=overall", subPageKey: 'overall' },
+      { title: "Waiting for Customer Approval", href: "/om?tab=waiting-approval", subPageKey: 'waitingApproval' },
+      { title: "Hold for Material", href: "/om?tab=hold-for-material", subPageKey: 'holdForMaterial' },
+      { title: "Work in Progress", href: "/om?tab=work-in-progress", subPageKey: 'workInProgress' },
+      { title: "Completed", href: "/om?tab=completed", subPageKey: 'completed' },
+      { title: "Parking Status", href: "/om?tab=deal-not-done", subPageKey: 'parkingStatus' },
+      { title: "Incentive Report", href: "/om?tab=overall&incentive=1", subPageKey: 'incentiveReport' },
+  ]},
   { title: "Customer", href: "/customer", icon: Users, permission: 'CUSTOMER_VIEW', pageKey: 'customer', children: [
       { title: "Customer Details", href: "/customer?tab=details", subPageKey: 'customerDetailsTab' }, 
       { title: "Customer Ledger", href: "/customer?tab=ledger", subPageKey: 'customerLedgerTab' },
@@ -31,6 +38,7 @@ const sidebarNavItems = [
   { title: "Employee", href: "/labour", icon: HardHat, permission: 'LABOUR_VIEW', pageKey: 'labour', children: [
       { title: "Employee Details", href: "/labour?tab=details", subPageKey: 'labourDetailsTab' },
       { title: "Employee Ledger", href: "/labour?tab=ledger", subPageKey: 'labourLedgerTab' },
+      { title: "Labour Attendance", href: "/attendance", subPageKey: 'labourLedgerTab' },
   ]},
   { title: "Supplier", href: "/supplier", icon: Package, permission: 'SUPPLIER_VIEW', pageKey: 'supplier', children: [
       { title: "Supplier Details", href: "/supplier?tab=details", subPageKey: 'supplierDetailsTab' }, 
@@ -53,95 +61,50 @@ const sidebarNavItems = [
   ]},
   { title: "Summary", href: "/summary", icon: BarChart, permission: 'SUMMARY_VIEW', pageKey: 'summary' },
   { title: "Daily Tasks", href: "/daily-tasks", icon: ClipboardList, permission: 'DAILY_TASKS_VIEW', pageKey: 'dailyTasks' },
+  { title: "Approvals", href: "/approvals", icon: Mail, permission: 'APPROVALS_VIEW', pageKey: 'approvals', children: [
+      { title: "Inbox", href: "/approvals?tab=inbox", subPageKey: 'inbox' },
+      { title: "New Request", href: "/approvals?tab=request", subPageKey: 'request' },
+      { title: "Sent", href: "/approvals?tab=sent", subPageKey: 'sent' },
+      { title: "History", href: "/approvals?tab=history", subPageKey: 'history' },
+  ]},
 ];
 
 const SidebarContent = ({ onLinkClick }) => {
   const { user, logout, profile } = useAuthStore();
-  const { can } = usePermissionStore();
+  const { can, permissions, initialized: permissionsInitialized } = usePermissionStore();
   const { hasAccess, loading: pageAccessLoading } = usePageAccess();
   const { companyDetails } = useCompanyStore();
   const navigate = useNavigate();
   const location = useLocation();
-  const [openSections, setOpenSections] = useState({});
   const [isLogoutModalOpen, setIsLogoutModalOpen] = useState(false);
 
-  // Memoize filtered menu items to prevent infinite re-renders
   const allowedNavItems = useMemo(() => {
-    // If still loading, return empty array to show loading state
-    if (pageAccessLoading) {
+    if (pageAccessLoading || !permissionsInitialized) {
       return [];
     }
 
     try {
       return sidebarNavItems.filter(item => {
-        // Check permission first
-        if (item.permission && !can(item.permission)) return false;
-        
-        // Check page visibility from user_page_visibility
         if (item.pageKey) {
-          const hasPageAccess = hasAccess(item.pageKey);
-          if (!hasPageAccess) {
-            console.log(`🚫 Access denied to: ${item.pageKey}`);
-            return false;
-          }
-          console.log(`✅ Access granted to: ${item.pageKey}`);
+          return hasAccess(item.pageKey);
         }
-        
+        if (item.permission) {
+          return can(item.permission);
+        }
         return true;
-      }).map(item => {
-        // Create a shallow copy to avoid mutation
-        const filteredItem = { ...item };
-        
-        // Filter children based on subpage visibility
-        if (item.children && item.pageKey && item.children.length > 0) {
-          const visibleChildren = item.children.filter(child => {
-            if (child.subPageKey) {
-              try {
-                const hasSubPageAccess = hasAccess(item.pageKey, child.subPageKey);
-                if (!hasSubPageAccess) {
-                  console.log(`🚫 Access denied to subpage: ${item.pageKey}/${child.subPageKey}`);
-                  return false;
-                }
-                console.log(`✅ Access granted to subpage: ${item.pageKey}/${child.subPageKey}`);
-                return true;
-              } catch (error) {
-                console.warn('Error checking subpage access:', error);
-                return true; // Default to visible if error
-              }
-            }
-            return true;
-          });
-          
-          filteredItem.children = visibleChildren;
-        }
-        
-        return filteredItem;
       });
     } catch (error) {
       console.warn('Error filtering navigation items:', error);
-      // Fallback to permission-only filtering
       return sidebarNavItems.filter(item => !item.permission || can(item.permission));
     }
-  }, [can, pageAccessLoading, hasAccess]); // Added hasAccess back to dependencies
-
-  // Memoize the active parent calculation to prevent unnecessary re-renders
-  const activeParent = useMemo(() => {
-    return allowedNavItems.find(item => location.pathname.startsWith(item.href));
-  }, [location.pathname, allowedNavItems]);
-
-  useEffect(() => {
-    if (activeParent && !openSections[activeParent.title]) {
-      setOpenSections(prev => ({ ...prev, [activeParent.title]: true }));
-    }
-  }, [activeParent, openSections]);
+  }, [can, permissions, permissionsInitialized, pageAccessLoading, hasAccess]);
 
   const handleLogout = () => { logout(); navigate('/login'); };
-  const toggleSection = (title) => setOpenSections(prev => ({ ...prev, [title]: !prev[title] }));
   const handleNavigate = (href) => {
     navigate(href);
-    if(onLinkClick) onLinkClick();
-  }
-  
+    if (onLinkClick) onLinkClick();
+  };
+
   const isLinkActive = (item) => location.pathname.startsWith(item.href);
 
   return (
@@ -156,7 +119,12 @@ const SidebarContent = ({ onLinkClick }) => {
             onClick={() => navigate('/dashboard')}
           >
             <img 
-              src={companyDetails.logo || "https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEhUspgoCiiYzdVTGXzZ_eGuIJ4DFg467VMmQwkaQgCwek_y_BYYegfR67o1gk2bXxPaWd6VhJoR-7npqySIzyK8IV7EY67YDAgviRmXwOA5FzauC4kmjeqe4C-y9Du6u5aOsZiPvRBv0xnoKb6Pi5KGlDs3KxoeyMT5oQYY5ffMBD9s412M4KrDevShgOw/s320/logo.png"} 
+              src={companyDetails.logo || "/api/public/branding/logo"}
+              onError={(e) => {
+                if (e.currentTarget.dataset.fallback === '1') return;
+                e.currentTarget.dataset.fallback = '1';
+                e.currentTarget.src = `${import.meta.env.BASE_URL}malwa_logo.png`;
+              }} 
               alt="Company Logo" 
               className="h-32 w-auto object-contain" 
             />
@@ -184,11 +152,11 @@ const SidebarContent = ({ onLinkClick }) => {
               </div>
             )}
             <div className="ml-3 truncate">
-              <p className="font-semibold text-white truncate">{user?.name || 'Malwa User'}</p>
-              {user?.id === 'super-admin-sheddy-001' || user?.email === 'Shahidmultaniii' ? (
+              <p className="font-semibold text-white truncate">{user?.name || profile?.name || 'Malwa User'}</p>
+              {user?.id === 'super-admin-sheddy-001' || user?.email === 'Shahidmultaniii' || profile?.role === 'Super Admin' ? (
                 <p className="text-xs text-yellow-400 font-bold animate-pulse">👑 GOD MODE</p>
               ) : (
-                <p className="text-xs text-blue-300 font-bold">{user?.role || 'Admin'}</p>
+                <p className="text-xs text-blue-300 font-bold">{profile?.role || user?.role || 'User'}</p>
               )}
             </div>
           </div>
@@ -198,37 +166,27 @@ const SidebarContent = ({ onLinkClick }) => {
           {allowedNavItems.map((item) => {
             const isActive = isLinkActive(item);
             return (
-              <div key={item.title}>
-                <div className={`flex items-center justify-between p-2 rounded-lg text-white hover:bg-blue-800 cursor-pointer transition-colors duration-200 ${isActive ? 'bg-brand-red font-semibold' : ''}`} onClick={() => item.children ? toggleSection(item.title) : handleNavigate(item.href)}>
-                  <div className={`flex items-center relative`}>
-                     {isActive && <div className="absolute -left-2 w-1 h-full bg-brand-gold rounded-r-full"></div>}
-                    <item.icon className="h-6 w-6" />
-                    <span className="ml-3 font-medium text-base">{item.title}</span>
-                  </div>
-                  {item.children && <ChevronDown className={`h-5 w-5 transition-transform duration-200 ${openSections[item.title] ? 'rotate-180' : ''}`} />}
+              <div
+                key={item.title}
+                className={`flex items-center p-2 rounded-lg text-white hover:bg-blue-800 cursor-pointer transition-colors duration-200 ${isActive ? 'bg-brand-red font-semibold' : ''}`}
+                onClick={() => handleNavigate(item.href)}
+              >
+                <div className="flex items-center relative">
+                  {isActive && <div className="absolute -left-2 w-1 h-full bg-brand-gold rounded-r-full"></div>}
+                  <item.icon className="h-6 w-6" />
+                  <span className="ml-3 font-medium text-base">{item.title}</span>
                 </div>
-                <AnimatePresence>
-                {openSections[item.title] && item.children && (
-                  <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.18, ease: 'easeOut' }} className="overflow-hidden">
-                    <div className="pl-6 pt-2 space-y-1">
-                      {item.children.map((child) => (
-                        <NavLink key={child.title} to={child.href} onClick={onLinkClick} className={({ isActive: isChildActive }) => `flex items-center p-2 text-base rounded-lg hover:bg-blue-800 transition-colors duration-200 relative ${ isChildActive ? 'bg-blue-900/50 text-white font-semibold' : 'text-blue-100' }`}>
-                          <span className="w-1.5 h-1.5 rounded-full bg-current mr-4"></span>
-                          {child.title}
-                        </NavLink>
-                      ))}
-                    </div>
-                  </motion.div>
-                )}
-                </AnimatePresence>
               </div>
-          )})}
+            );
+          })}
         </nav>
 
         <div className="p-4 border-t border-blue-800/50 space-y-2 shrink-0 relative z-10">
-          <NavLink to="/settings" className="flex items-center justify-center w-full p-2 text-base font-medium text-white rounded-lg hover:bg-blue-800">
-            <Settings className="h-6 w-6 mr-2" /> Settings
-          </NavLink>
+          {hasAccess('settings') && (
+            <NavLink to="/settings" className="flex items-center justify-center w-full p-2 text-base font-medium text-white rounded-lg hover:bg-blue-800">
+              <Settings className="h-6 w-6 mr-2" /> Settings
+            </NavLink>
+          )}
           <button onClick={() => setIsLogoutModalOpen(true)} className="flex items-center justify-center w-full p-2 text-base font-medium text-white bg-brand-red rounded-lg hover:bg-brand-red-dark">
             <LogOut className="h-6 w-6 mr-2" /> Logout
           </button>
@@ -239,10 +197,15 @@ const SidebarContent = ({ onLinkClick }) => {
 };
 
 const Sidebar = () => {
-    const { isSidebarOpen } = useUiStore();
+    const { isSidebarOpen, setSidebarOpen } = useUiStore();
+    const closeOnMobile = () => {
+      if (window.matchMedia('(max-width: 767px)').matches) {
+        setSidebarOpen(false);
+      }
+    };
     return (
         <aside className={`fixed top-0 left-0 h-full z-40 flex flex-col w-64 shrink-0 bg-gradient-to-b from-brand-blue to-blue-900 dark:from-blue-950 dark:to-blue-900 transition-transform duration-300 ease-out ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'} shadow-2xl`}>
-            <SidebarContent />
+            <SidebarContent onLinkClick={closeOnMobile} />
         </aside>
     );
 };

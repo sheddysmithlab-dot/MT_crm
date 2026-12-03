@@ -1,0 +1,25 @@
+Malwa CRM Frontend — crm.malwatrolley.com
+Build: 2026-11-24 11:01:20 (project deploy/crm/)
+
+API: https://crm.malwatrolley.com/api
+Bridge → VPS http://200.97.171.119:8015
+Do NOT use crm.ecomalwa.com
+
+Upload folder: deploy/crm/
+  → Hostinger site ROOT (contents of crm/ OR the crm folder itself
+     if your host already points document root at /crm)
+
+Required files inside crm/:
+  index.html
+  assets/   (JS/CSS)
+  .htaccess          ← Show hidden files ON
+  api-bridge.php
+  api-backend.txt    ← must be: http://200.97.171.119:8015
+  api-diag.php       ← optional check
+
+After upload:
+  1. Hard refresh Ctrl+Shift+R (or Incognito)
+  2. Open https://crm.malwatrolley.com/api/health/live → JSON alive
+  3. Login: admin@malwatrolley.com / Malwa#822
+
+Built assets: index-B436p4UD.js, index-16RgSP_c.css

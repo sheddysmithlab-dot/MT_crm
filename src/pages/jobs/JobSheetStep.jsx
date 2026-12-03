@@ -4,31 +4,86 @@
 
 
 
-import { Save, FileText, Printer } from "lucide-react";
+import { Save, FileText, Printer, ClipboardList } from "lucide-react";
 import React, { useState, useEffect } from "react";
+import SendForApprovalButton from "@/components/approvals/SendForApprovalButton";
 import { toItemsArray } from "@/utils/jsonField";
 import JobSearchBar from "@/components/jobs/JobSearchBar";
 import JobReportList from "@/components/jobs/JobReportList";
 import ConfirmModal from "@/components/ui/ConfirmModal";
 import Modal from "@/components/ui/Modal";
+import MaterialPlanningModal from "@/components/jobs/MaterialPlanningModal";
 import AssignedManagerLine, { AssignedManagerTableRow } from "@/components/jobs/AssignedManagerLine";
 import AutocompleteInput from "@/components/ui/AutocompleteInput";
 import ComboBox from "@/components/ui/ComboBox";
 import { dbOperations } from "@/lib/db";
 import { toast } from "sonner";
 import { openPrintPreview, PRINT_PRESETS } from '@/utils/printHelpers';
-import { jsPDF } from 'jspdf';
-import html2canvas from 'html2canvas';
+import Button from "@/components/ui/Button";
+import {
+  blobToBase64,
+  handleWhatsAppLinkClick,
+  hasWhatsAppExtension,
+  isMobileDevice,
+  openWhatsAppChat,
+  sendWhatsAppBatch,
+  toWhatsAppLink,
+} from "@/utils/whatsapp";
+import {
+  buildSectionJpeg,
+  downloadBlob,
+  findWorkerPhone,
+  workOrderFileName,
+} from "@/utils/workOrderWhatsApp";
 import { saveRateListMemory } from "@/utils/rateListMemory";
 import useDeleteHistoryStore from '@/store/deleteHistoryStore';
 import { broadcastDataChange, DATA_SYNC_EVENT } from '@/utils/dataSync';
-import { getAssignedManagerFields, normalizeAssignedManager } from "@/utils/jobAssignment";
+import { getAssignedManagerFields, normalizeAssignedManager, deleteLinkedJobRecords } from "@/utils/jobAssignment";
+import FitZoomPane from "@/components/FitZoomPane";
+import { buildJobSheetDbPayload, persistWorkOrdersFromJobSheet } from "@/utils/workOrderPersist";
+import { syncJobSheetLedgers } from "@/utils/jobSheetLedgerSync";
+import { ensureJobUid, getJobUid } from "@/utils/jobUid";
+import DevJobUidChip from "@/components/DevJobUidChip";
+import {
+  ctxJobSheetDate,
+  isNewJobSheet,
+  jobSheetDateOf,
+  localDateString,
+  lookupJobSheetDate,
+  todayDateString,
+  withJobSheetDate,
+} from "@/utils/jobSheetDate";
+import { lookupJobContactNo } from "@/utils/jobContactLookup";
+
+const WhatsAppIcon = ({ className }) => (
+  <svg viewBox="0 0 24 24" className={className} fill="currentColor" aria-hidden="true">
+    <path d="M20.52 3.48A11.86 11.86 0 0 0 12.06 0C5.5 0 .16 5.33.16 11.89c0 2.1.55 4.14 1.6 5.95L0 24l6.3-1.65a11.9 11.9 0 0 0 5.76 1.47h.01c6.56 0 11.9-5.34 11.9-11.9 0-3.18-1.24-6.16-3.45-8.44zM12.07 21.3h-.01a9.4 9.4 0 0 1-4.79-1.31l-.34-.2-3.74.98 1-3.64-.22-.37a9.36 9.36 0 0 1-1.44-5.0C2.53 6.64 6.8 2.38 12.07 2.38c2.5 0 4.85.97 6.62 2.75a9.3 9.3 0 0 1 2.74 6.61c0 5.26-4.28 9.56-9.36 9.56zm5.32-7.15c-.29-.15-1.72-.85-1.99-.94-.27-.1-.46-.15-.66.14-.19.29-.76.94-.93 1.13-.17.2-.34.22-.63.07-.29-.15-1.22-.45-2.33-1.43-.86-.77-1.44-1.71-1.61-2-.17-.29-.02-.45.13-.59.13-.13.29-.34.44-.51.15-.17.19-.29.29-.48.1-.2.05-.36-.02-.51-.07-.15-.66-1.59-.9-2.18-.24-.57-.48-.49-.66-.5h-.56c-.2 0-.51.07-.78.36-.27.29-1.02 1-1.02 2.43s1.05 2.82 1.19 3.01c.15.2 2.06 3.15 5 4.42.7.3 1.24.48 1.67.62.7.22 1.34.19 1.84.12.56-.08 1.72-.7 1.96-1.38.24-.68.24-1.26.17-1.38-.07-.12-.27-.19-.56-.34z" />
+  </svg>
+);
 
 const EMPTY_JOB_FILTERS = {
   vehicleNo: '',
   partyName: '',
   dateFrom: '',
   dateTo: '',
+};
+
+/** Always stamp an explicit qty so Labour Bill / Invoice never fall back to multiplier-as-qty. */
+const lineHasQty = (item) =>
+  (item?.qty != null && item.qty !== '') ||
+  (item?.quantity != null && item.quantity !== '');
+
+const normalizeLineForCarry = (item, fallback = null) => {
+  const src = item || {};
+  const fb = fallback || {};
+  const hasExplicitQty = lineHasQty(src) || lineHasQty(fb);
+  const qty = hasExplicitQty
+    ? Math.max(1, parseFloat(src.qty ?? src.quantity ?? fb.qty ?? fb.quantity) || 1)
+    : Math.max(1, parseFloat(src.multiplier ?? fb.multiplier) || 1);
+  const multiplier = hasExplicitQty
+    ? (parseFloat(src.multiplier ?? fb.multiplier) || 1)
+    : 1;
+  return { ...fb, ...src, qty, multiplier };
 };
 
 const JobSheetStep = ({ registerOnNext }) => {
@@ -42,8 +97,11 @@ const JobSheetStep = ({ registerOnNext }) => {
   const [categories, setCategories] = useState([]);
   const [inventoryItems, setInventoryItems] = useState([]);
   const [isWorkOrderModalOpen, setIsWorkOrderModalOpen] = useState(false);
+  const [isMaterialPlanningOpen, setIsMaterialPlanningOpen] = useState(false);
   const [showPrintPreview, setShowPrintPreview] = useState(false);
   const [workOrderTimelines, setWorkOrderTimelines] = useState({});
+  const [waSendQueue, setWaSendQueue] = useState(null);
+  const [waBusy, setWaBusy] = useState(false);
   const [estimateItems, setEstimateItems] = useState(() => {
     const saved = localStorage.getItem("inspectionItems");
     return saved ? JSON.parse(saved) : [];
@@ -74,13 +132,16 @@ const JobSheetStep = ({ registerOnNext }) => {
 
   const loadVendorsAndLabourers = async () => {
     try {
-      const vendorData = await dbOperations.getAll('vendors');
+      const [vendorData, labourData] = await Promise.all([
+        dbOperations.refreshFromApi('vendors').catch(() => dbOperations.getAll('vendors')),
+        dbOperations.refreshFromApi('labour').catch(() => dbOperations.getAll('labour')),
+      ]);
       setVendors(vendorData || []);
-      
-      const labourData = await dbOperations.getAll('labour');
       setLabourers(labourData || []);
+      return { vendors: vendorData || [], labourers: labourData || [] };
     } catch (error) {
       console.error('Failed to load vendors/labourers:', error);
+      return { vendors: [], labourers: [] };
     }
   };
 
@@ -166,7 +227,7 @@ const JobSheetStep = ({ registerOnNext }) => {
 
   // 🔧 Backend Save Function - Saves job sheets to JSON file
   const saveJobSheetsToBackend = async () => {
-    if (!window.electron?.fs?.writeFile) {
+    if (!(window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
       console.log('⚠️ Electron not available - skipping backend save');
       return;
     }
@@ -214,27 +275,80 @@ const JobSheetStep = ({ registerOnNext }) => {
 
   const handleEditRecord = (record) => {
     try {
-      const ctx = {
+      const uid = ensureJobUid(record);
+      const ctx = withJobSheetDate({
         vehicleNo: record.vehicle_no,
         partyName: record.party_name,
         contactNo: record.phone || record.contactNo || '',
         wheeler: record.wheeler,
         date: record.date,
         assignedManager: normalizeAssignedManager(record),
-      };
+        job_uid: uid,
+        jobUid: uid,
+      }, jobSheetDateOf(record) || todayDateString());
       localStorage.setItem('jobsContext', JSON.stringify(ctx));
       setJobCtx(ctx);
 
       // Track which job record is currently open — extra work is scoped to this id
       setCurrentJobId(record.id);
 
-      if (record.inspection_items) {
-        setEstimateItems(record.inspection_items);
-        localStorage.setItem('inspectionItems', JSON.stringify(record.inspection_items));
+      const parseMaybeJson = (value) => {
+        let cur = value;
+        for (let i = 0; i < 3; i += 1) {
+          if (typeof cur !== 'string') break;
+          const text = cur.trim();
+          if (!(text.startsWith('{') || text.startsWith('['))) break;
+          try {
+            cur = JSON.parse(text);
+          } catch {
+            break;
+          }
+        }
+        return cur;
+      };
+
+      const normalizeJobLine = (raw = {}) => {
+        const cost = parseFloat(raw.cost ?? raw.rate ?? raw.amount ?? 0) || 0;
+        const qty = parseFloat(raw.qty ?? raw.quantity ?? 1) || 1;
+        const total = parseFloat(raw.total ?? raw.amount ?? cost * qty) || 0;
+        const workBy = raw.workBy || raw.work_by || raw.workOrder || 'Labour';
+        return {
+          ...raw,
+          item: raw.item || raw.work || raw.name || '',
+          category: raw.category || '',
+          condition: raw.condition || 'OK',
+          cost,
+          qty,
+          multiplier: parseFloat(raw.multiplier ?? 1) || 1,
+          total,
+          workBy,
+          notes: raw.notes || '',
+          workOrder: raw.workOrder || workBy,
+          assignedTo: raw.assignedTo || raw.assigned_to || '',
+        };
+      };
+
+      const itemsBlob = parseMaybeJson(record.items);
+      let inspection = parseMaybeJson(record.inspection_items);
+      if (!Array.isArray(inspection) || inspection.length === 0) {
+        if (Array.isArray(itemsBlob?.inspection_items)) inspection = itemsBlob.inspection_items;
+        else if (Array.isArray(itemsBlob)) inspection = itemsBlob.filter((x) => !x?.is_extra && !x?.isExtra);
+        else inspection = [];
       }
 
       // Load extra work ONLY from the database record — never from generic localStorage
-      setExtraWork(Array.isArray(record.extra_work) ? record.extra_work : []);
+      let extra = parseMaybeJson(record.extra_work);
+      if (!Array.isArray(extra) || extra.length === 0) {
+        if (Array.isArray(itemsBlob?.extra_work)) extra = itemsBlob.extra_work;
+        else if (Array.isArray(itemsBlob)) extra = itemsBlob.filter((x) => x?.is_extra || x?.isExtra);
+        else extra = [];
+      }
+
+      const mappedInspection = (Array.isArray(inspection) ? inspection : []).map(normalizeJobLine);
+      const mappedExtra = (Array.isArray(extra) ? extra : []).map(normalizeJobLine);
+      setEstimateItems(mappedInspection);
+      localStorage.setItem('inspectionItems', JSON.stringify(mappedInspection));
+      setExtraWork(mappedExtra);
 
       if (record.discount !== undefined) setDiscount(record.discount);
       if (record.status) setJobStatus(record.status);
@@ -258,6 +372,13 @@ const JobSheetStep = ({ registerOnNext }) => {
       }
       
       await dbOperations.delete('jobsheets', id);
+      if (jobsheet) {
+        try {
+          await deleteLinkedJobRecords(dbOperations, jobsheet);
+        } catch (linkError) {
+          console.error('Linked job delete failed:', linkError);
+        }
+      }
       await saveJobSheetsToBackend();
       toast.success('Job sheet deleted successfully');
       loadRecords();
@@ -268,20 +389,6 @@ const JobSheetStep = ({ registerOnNext }) => {
     }
   };
 
-  const getVendorPercentageByAmount = (amount) => {
-    const total = parseFloat(amount) || 0;
-
-    if (total >= 1000 && total <= 5999) return 25;
-    if (total >= 6000 && total <= 10999) return 20;
-    if (total >= 11000 && total <= 30999) return 15;
-    if (total >= 31000 && total <= 50999) return 12;
-    if (total >= 51000 && total <= 159999) return 10;
-    if (total >= 160000 && total <= 500000) return 8;
-
-    if (total < 1000) return 25;
-    return 8;
-  };
-
   const calculateJobItemAmount = (item) => {
     const explicitTotal = parseFloat(item?.total);
     if (!Number.isNaN(explicitTotal) && explicitTotal > 0) {
@@ -289,7 +396,15 @@ const JobSheetStep = ({ registerOnNext }) => {
     }
 
     const cost = parseFloat(item?.cost ?? item?.rate ?? 0) || 0;
-    const multiplier = parseFloat(item?.multiplier ?? item?.qty ?? item?.quantity ?? 1) || 1;
+    const hasExplicitQty =
+      (item?.qty != null && item.qty !== '') ||
+      (item?.quantity != null && item.quantity !== '');
+    if (hasExplicitQty) {
+      const qty = Math.max(1, parseFloat(item.qty ?? item.quantity) || 1);
+      const mult = parseFloat(item?.multiplier) || 1;
+      return cost * qty * mult;
+    }
+    const multiplier = parseFloat(item?.multiplier ?? 1) || 1;
     return cost * multiplier;
   };
 
@@ -302,26 +417,35 @@ const JobSheetStep = ({ registerOnNext }) => {
         const existing = savedJobSheet.find(
           (e) => e.item === item.item && e.category === item.category
         );
-        return {
-          ...item,
-          workOrder: existing?.workOrder || item.workOrder || "",
-          assignedTo: existing?.assignedTo || item.assignedTo || "",
-          workBy: existing?.workBy || "Labour",
-          notes: existing?.notes || "",
-          multiplier: item.multiplier || 1,
-        };
+        // Prefer Job Sheet draft qty (user edits) over inspection carry when both exist
+        const qtySource = lineHasQty(existing) ? existing : item;
+        return normalizeLineForCarry(
+          {
+            ...item,
+            workOrder: existing?.workOrder || item.workOrder || "",
+            assignedTo: existing?.assignedTo || item.assignedTo || "",
+            workBy: existing?.workBy || "Labour",
+            notes: existing?.notes || "",
+            qty: qtySource?.qty ?? qtySource?.quantity,
+            quantity: qtySource?.quantity ?? qtySource?.qty,
+            multiplier: existing?.multiplier ?? item.multiplier,
+          },
+          existing
+        );
       });
       setEstimateItems(merged);
     } else {
-      const init = estimateItems.map((item) => ({
-        ...item,
-        workOrder: item.workOrder || "",
-        assignedTo: item.assignedTo || "",
-        workBy: "Labour",
-        notes: "",
-        multiplier: item.multiplier || 1,
-      }));
-      setEstimateItems(init);
+      setEstimateItems(
+        estimateItems.map((item) =>
+          normalizeLineForCarry({
+            ...item,
+            workOrder: item.workOrder || "",
+            assignedTo: item.assignedTo || "",
+            workBy: "Labour",
+            notes: "",
+          })
+        )
+      );
     }
     
     // extraWork is loaded from DB — no localStorage init needed here
@@ -330,36 +454,88 @@ const JobSheetStep = ({ registerOnNext }) => {
   // Sync estimateItems to localStorage whenever they change (for data carry-forward to next steps)
   useEffect(() => {
     if (estimateItems && estimateItems.length > 0) {
-      localStorage.setItem('jobSheetEstimate', JSON.stringify(estimateItems));
+      localStorage.setItem(
+        'jobSheetEstimate',
+        JSON.stringify(estimateItems.map((it) => normalizeLineForCarry(it)))
+      );
     }
   }, [estimateItems]);
 
-  // When job context changes and no record is being edited, look up DB to reload correct extra work
+  // Keep non-empty extra work draft in sync (empty [] on first mount must not wipe a prior draft
+  // before the DB match effect loads the correct rows; Next/save always writes the final copy)
+  useEffect(() => {
+    if (!extraWork?.length) return;
+    localStorage.setItem(
+      'extraWork',
+      JSON.stringify(extraWork.map((it) => normalizeLineForCarry(it)))
+    );
+  }, [extraWork]);
+
+  // When job context has job_uid and no record is being edited, hydrate from that uid only
   useEffect(() => {
     if (!jobCtx.vehicleNo || !jobCtx.date) return;
     // If a record is already loaded via handleEditRecord, currentJobId is set — don't override
     if (currentJobId) return;
 
-    // For jobs loaded via jobsContext (e.g. from Inspection step), find the matching DB record
+    const ctxUid = getJobUid(jobCtx);
     (async () => {
       try {
+        // Never auto-bind by vehicle+date (causes overwrite across visits).
+        // Only hydrate when the same job_uid is already in context.
+        if (!ctxUid) {
+          setExtraWork([]);
+          setJobCtx((prev) => withJobSheetDate(prev, prev.jobSheetDate || todayDateString()));
+          return;
+        }
         const allRecords = await dbOperations.getAll('jobsheets');
-        const match = allRecords.find(
-          (r) => r.vehicle_no === jobCtx.vehicleNo && r.date === jobCtx.date
-        );
+        const match = allRecords.find((r) => getJobUid(r) === ctxUid);
         if (match) {
           setCurrentJobId(match.id);
           setExtraWork(Array.isArray(match.extra_work) ? match.extra_work : []);
+          setJobCtx((prev) => withJobSheetDate({
+            ...prev,
+            job_uid: ctxUid,
+            jobUid: ctxUid,
+          }, prev.jobSheetDate || jobSheetDateOf(match)));
         } else {
-          // Truly a new job — start with empty extra work
           setExtraWork([]);
+          setJobCtx((prev) => withJobSheetDate(prev, prev.jobSheetDate || todayDateString()));
         }
       } catch (e) {
         console.error('Failed to load job extra work from DB:', e);
         setExtraWork([]);
       }
     })();
-  }, [jobCtx.vehicleNo, jobCtx.date]);
+  }, [jobCtx.vehicleNo, jobCtx.date, jobCtx.job_uid, jobCtx.jobUid]);
+
+  // Fill what the step context did not carry: Estimate never passes the phone, and without an
+  // estimate date the record match above cannot run.
+  useEffect(() => {
+    if (!jobCtx.vehicleNo && !jobCtx.partyName) return;
+    let cancelled = false;
+    (async () => {
+      let contactNo = '';
+      let jobSheetDate = '';
+      if (!jobCtx.contactNo) {
+        contactNo = await lookupJobContactNo({ vehicleNo: jobCtx.vehicleNo, partyName: jobCtx.partyName }).catch(() => '');
+      }
+      if (!jobCtx.jobSheetDate && !jobCtx.date) {
+        jobSheetDate = jobCtx.vehicleNo
+          ? (await lookupJobSheetDate({ vehicleNo: jobCtx.vehicleNo, partyName: jobCtx.partyName }).catch(() => ({}))).jobSheetDate
+          : '';
+        jobSheetDate = jobSheetDate || todayDateString();
+      }
+      if (cancelled || (!contactNo && !jobSheetDate)) return;
+      setJobCtx((prev) => {
+        const next = contactNo && !prev.contactNo ? { ...prev, contactNo } : prev;
+        return jobSheetDate && !prev.jobSheetDate ? withJobSheetDate(next, jobSheetDate) : next;
+      });
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobCtx.vehicleNo, jobCtx.partyName, jobCtx.date]);
 
   // Handle field changes
   const handleEstimateChange = (index, field, value) => {
@@ -368,18 +544,43 @@ const JobSheetStep = ({ registerOnNext }) => {
     setEstimateItems(updated);
   };
 
+  /** Every task row must have Work Order (Vendor/Labour) and Assigned To. Blank extra-work rows are ignored. */
+  const findUnassignedRow = () => {
+    const check = (rows, label, skipBlank) => {
+      for (let i = 0; i < rows.length; i += 1) {
+        const it = rows[i] || {};
+        if (skipBlank && !String(it.item || '').trim() && !(parseFloat(it.cost) > 0)) continue;
+        const name = String(it.item || '').trim() || `row ${i + 1}`;
+        if (!it.workOrder) return `${label} "${name}": Work Order (Vendor / Labour) select karein`;
+        if (!String(it.assignedTo || '').trim()) return `${label} "${name}": Assigned To select karein`;
+      }
+      return '';
+    };
+    return check(estimateItems, 'Inspection Task', false) || check(extraWork, 'Extra Work', true);
+  };
+
   // Save Notes & WorkBy to localStorage and database
-  const saveJobSheet = async () => {
+  const saveJobSheet = async ({ silentUpdate = false } = {}) => {
+    const missing = findUnassignedRow();
+    if (missing) {
+      toast.error(missing);
+      return false;
+    }
     try {
       const vehicleNo = jobCtx.vehicleNo || '';
       const date = jobCtx.date || new Date().toISOString().split('T')[0];
       
       // Save inspection items, extra work, and job context for carry-forward to ChalanStep
-      localStorage.setItem("jobSheetEstimate", JSON.stringify(estimateItems));
-      localStorage.setItem("extraWork", JSON.stringify(extraWork));
+      // Always stamp explicit qty so Labour Bill does not fall back to multiplier-as-qty
+      const carryEstimate = estimateItems.map((it) => normalizeLineForCarry(it));
+      const carryExtra = extraWork.map((it) => normalizeLineForCarry(it));
+      localStorage.setItem("jobSheetEstimate", JSON.stringify(carryEstimate));
+      localStorage.setItem("extraWork", JSON.stringify(carryExtra));
+      const visitUid = ensureJobUid(jobCtx);
+      const jobCtxWithUid = { ...jobCtx, job_uid: visitUid, jobUid: visitUid };
       localStorage.setItem('jobsContext', JSON.stringify({
-        ...jobCtx,
-        assignedManager: normalizeAssignedManager(jobCtx),
+        ...jobCtxWithUid,
+        assignedManager: normalizeAssignedManager(jobCtxWithUid),
       }));
 
       // Save to Rate List Memory (Estimate prices as actual_price)
@@ -397,189 +598,83 @@ const JobSheetStep = ({ registerOnNext }) => {
         await saveRateListMemory(rateItems, 'estimate');
       }
 
-      // Check for existing record with same vehicle number and date
+      // Update only by currentJobId — never merge by vehicle+date
       const allRecords = await dbOperations.getAll('jobsheets');
-      const existingRecord = allRecords.find(
-        record => record.vehicle_no === vehicleNo && record.date === date
-      );
+      const existingRecord =
+        currentJobId
+          ? allRecords.find((record) => String(record.id) === String(currentJobId))
+          : null;
 
-      const jobSheetData = {
-        vehicle_no: vehicleNo,
-        party_name: jobCtx.partyName || '',
+      const jobSheetDate =
+        jobCtx.jobSheetDate || (existingRecord ? jobSheetDateOf(existingRecord) : '') || todayDateString();
+      const ctxWithDate = withJobSheetDate(jobCtxWithUid, jobSheetDate);
+      if (ctxWithDate.jobSheetDate !== jobCtx.jobSheetDate || getJobUid(jobCtx) !== visitUid) {
+        setJobCtx(ctxWithDate);
+      }
+      localStorage.setItem('jobsContext', JSON.stringify({
+        ...ctxWithDate,
+        assignedManager: normalizeAssignedManager(jobCtxWithUid),
+      }));
+
+      const jobSheetData = buildJobSheetDbPayload({
+        vehicleNo,
+        partyName: jobCtx.partyName || '',
         wheeler: jobCtx.wheeler || '',
-        date: date,
-        inspection_items: estimateItems,
-        extra_work: extraWork,
-        subtotal_inspection: estimateSubTotal,
-        subtotal_extra: extraWorkSubTotal,
-        discount: discount,
-        total: finalTotal,
-        grand_total: finalTotal,
-        ...getAssignedManagerFields(jobCtx),
-        status: jobStatus
-      };
+        contactNo: jobCtx.contactNo || jobCtx.phone || '',
+        date,
+        estimateItems,
+        extraWork,
+        estimateSubTotal,
+        extraWorkSubTotal,
+        discount,
+        finalTotal,
+        jobCtx: ctxWithDate,
+        jobStatus,
+        jobId: jobCtx.jobId || null,
+      });
 
-      // Add ledger entries for vendors and labour
-      const addLedgerEntries = async () => {
+      // Pre-cutoff job sheets keep posting ledgers on the estimate date (jobCtx.date)
+      const ledgerDateOpts = isNewJobSheet(existingRecord)
+        ? {
+            date: jobCtx.jobSheetDate || existingRecord?.jobsheet_date || localDateString(),
+            scopeToJobSheet: true,
+            previousDates: existingRecord?.jobsheet_date ? [existingRecord.jobsheet_date] : [],
+          }
+        : { date };
+
+      // Electron Malwa_crm_4.5 flow: refresh masters → delete old (vehicle+date) → add credits
+      const runLedgerSync = async (jobsheetId) => {
         try {
-          // Combine inspection items and extra work
-          const allItems = [...estimateItems, ...extraWork];
-          
-          console.log('[JobSheet] Processing items for ledger entries:', allItems);
-          
-          // Group items by vendor/labour
-          const vendorGroups = {};
-          const labourGroups = {};
-          
-          for (const item of allItems) {
-            if (item.workOrder && item.assignedTo && calculateTotal(item) > 0) {
-              const amount = calculateTotal(item);
-              const workDescription = item.item || 'Work';
-              
-              if (item.workOrder === 'Vendor') {
-                const vendor = vendors.find(v => v.name === item.assignedTo);
-                if (vendor) {
-                  if (!vendorGroups[vendor.id]) {
-                    vendorGroups[vendor.id] = {
-                      vendor: vendor,
-                      works: [],
-                      totalAmount: 0
-                    };
-                  }
-                  vendorGroups[vendor.id].works.push(workDescription);
-                  vendorGroups[vendor.id].totalAmount += amount;
-                }
-              } else if (item.workOrder === 'Labour') {
-                const labour = labourers.find(l => l.name === item.assignedTo);
-                if (labour) {
-                  if (!labourGroups[labour.id]) {
-                    labourGroups[labour.id] = {
-                      labour: labour,
-                      works: [],
-                      totalAmount: 0
-                    };
-                  }
-                  labourGroups[labour.id].works.push(workDescription);
-                  labourGroups[labour.id].totalAmount += amount;
-                }
-              }
-            }
+          const fresh = await loadVendorsAndLabourers();
+          const result = await syncJobSheetLedgers({
+            estimateItems,
+            extraWork,
+            vendors: fresh.vendors?.length ? fresh.vendors : vendors,
+            labourers: fresh.labourers?.length ? fresh.labourers : labourers,
+            jobCtx: ctxWithDate,
+            jobsheetId,
+            ...ledgerDateOpts,
+            vehicleNo,
+          });
+          if (result.unmatched?.length) {
+            toast.error(`Ledger skipped (name not found): ${result.unmatched.slice(0, 3).join(', ')}`);
           }
-          
-          console.log('[JobSheet] Vendor groups to create ledger entries:', vendorGroups);
-          console.log('[JobSheet] Labour groups to create ledger entries:', labourGroups);
-
-          // Create single ledger entry per vendor
-          for (const vendorId in vendorGroups) {
-            const group = vendorGroups[vendorId];
-            const combinedWork = group.works.join(', ');
-            
-            // Calculate slab-based percentage of total amount for vendor
-            const vendorPercentage = getVendorPercentageByAmount(group.totalAmount);
-            const vendorAmount = parseFloat(((group.totalAmount * vendorPercentage) / 100).toFixed(2));
-            
-            try {
-              await dbOperations.insert('vendor_ledger_entries', {
-                id: `${group.vendor.id}_${vehicleNo}_${date}_${Date.now()}`,
-                vendor_id: group.vendor.id,
-                entry_date: date,
-                particulars: combinedWork,
-                category: 'Multiple Works',
-                debit_amount: 0,
-                credit_amount: vendorAmount,
-                vehicle_no: vehicleNo,
-                wheeler: jobCtx.wheeler || '',
-                owner_name: jobCtx.partyName || '',
-                work: combinedWork,
-                reference_type: 'job_sheet',
-                reference_no: vehicleNo,
-                entry_type: 'job_sheet'
-              });
-              
-              console.log(`[JobSheet] Created vendor ledger entry for ${group.vendor.name} - Base: ₹${group.totalAmount}, %: ${vendorPercentage}, Credit: ₹${vendorAmount}`);
-              
-              // Broadcast change for real-time updates
-              broadcastDataChange('vendor_ledger_entries', 'add', { vendor_id: group.vendor.id });
-              
-              // Update vendor balance
-              const entries = await dbOperations.getByIndex('vendor_ledger_entries', 'vendor_id', group.vendor.id);
-              const balance = entries.reduce((sum, entry) => sum + (entry.credit_amount || 0) - (entry.debit_amount || 0), 0);
-              await dbOperations.update('vendors', group.vendor.id, {
-                current_balance: (group.vendor.opening_balance || 0) + balance
-              });
-            } catch (err) {
-              console.error('Error adding vendor ledger entry:', err);
-            }
+          if (result.vendorCount || result.labourCount) {
+            toast.success(
+              `Ledger updated: ${result.vendorCount} vendor, ${result.labourCount} labour`
+            );
+          } else if (!(result.unmatched?.length)) {
+            toast.message('No Vendor/Labour assignments with cost — ledger unchanged');
           }
-          
-          // Create single ledger entry per labour
-          for (const labourId in labourGroups) {
-            const group = labourGroups[labourId];
-            const combinedWork = group.works.join(', ');
-            
-            try {
-              await dbOperations.insert('labour_ledger_entries', {
-                id: `${group.labour.id}_${vehicleNo}_${date}_${Date.now()}`,
-                labour_id: group.labour.id,
-                entry_date: date,
-                particulars: combinedWork,
-                category: 'Multiple Works',
-                debit_amount: 0,
-                credit_amount: group.totalAmount,
-                vehicle_no: vehicleNo,
-                owner_name: jobCtx.partyName || '',
-                reference_type: 'job_sheet',
-                reference_no: vehicleNo,
-                entry_type: 'job_sheet'
-              });
-              
-              // Broadcast change for real-time updates
-              broadcastDataChange('labour_ledger_entries', 'add', { labour_id: group.labour.id });
-              
-              // Update labour balance
-              const entries = await dbOperations.getByIndex('labour_ledger_entries', 'labour_id', group.labour.id);
-              const balance = entries.reduce((sum, entry) => sum + (entry.credit_amount || 0) - (entry.debit_amount || 0), 0);
-              await dbOperations.update('labour', group.labour.id, {
-                current_balance: (group.labour.opening_balance || 0) + balance
-              });
-            } catch (err) {
-              console.error('Error adding labour ledger entry:', err);
-            }
-          }
+          return result;
         } catch (err) {
-          console.error('Error in addLedgerEntries:', err);
-          // Don't throw - allow job sheet to save even if ledger entries fail
+          console.error('Error syncing job sheet ledgers:', err);
+          toast.error(`Ledger sync failed: ${err.message}`);
+          return null;
         }
       };
 
-      // Helper function to delete old ledger entries for this job sheet
-      const deleteOldLedgerEntries = async () => {
-        try {
-          // Delete vendor ledger entries
-          const vendorEntries = await dbOperations.getAll('vendor_ledger_entries');
-          const oldVendorEntries = vendorEntries.filter(
-            entry => entry.reference_type === 'job_sheet' && entry.reference_no === vehicleNo && entry.entry_date === date
-          );
-          for (const entry of oldVendorEntries) {
-            await dbOperations.delete('vendor_ledger_entries', entry.id);
-            broadcastDataChange('vendor_ledger_entries', 'delete', { vendor_id: entry.vendor_id });
-          }
-          
-          // Delete labour ledger entries
-          const labourEntries = await dbOperations.getAll('labour_ledger_entries');
-          const oldLabourEntries = labourEntries.filter(
-            entry => entry.reference_type === 'job_sheet' && entry.reference_no === vehicleNo && entry.entry_date === date
-          );
-          for (const entry of oldLabourEntries) {
-            await dbOperations.delete('labour_ledger_entries', entry.id);
-            broadcastDataChange('labour_ledger_entries', 'delete', { labour_id: entry.labour_id });
-          }
-        } catch (err) {
-          console.error('Error deleting old ledger entries:', err);
-        }
-      };
-
-      // Map jobsheet status → estimate status
+      // Map jobsheet status → estimate status (same job_uid only when present)
       const estimateStatusMap = {
         'in-progress': 'pending-confirmation',
         'on-hold':     'deal-not-done',
@@ -589,45 +684,31 @@ const JobSheetStep = ({ registerOnNext }) => {
 
       const propagateToEstimates = async () => {
         try {
-          const vNo   = vehicleNo?.trim().toLowerCase();
-          const pName = jobCtx.partyName?.trim().toLowerCase();
-          if (!vNo && !pName) return;
           const allEstimates = await dbOperations.getAll('estimates');
-          const toUpdate = allEstimates.filter(r =>
-            (vNo   ? (r.vehicle_no  || '').trim().toLowerCase() === vNo   : true) &&
-            (pName ? (r.party_name  || '').trim().toLowerCase() === pName : true)
-          );
+          const toUpdate = allEstimates.filter((r) => getJobUid(r) === visitUid);
+          if (!toUpdate.length) return;
           await Promise.all(
             toUpdate.map(r => dbOperations.update('estimates', r.id, { status: propagatedEstimateStatus }))
           );
-          if (toUpdate.length) {
-            console.log(`✅ Propagated jobsheet status "${jobStatus}" → estimate "${propagatedEstimateStatus}" for ${toUpdate.length} record(s)`);
-            broadcastDataChange('estimates', 'updated', { vehicleNo: vNo, partyName: pName });
-          }
+          console.log(`✅ Propagated jobsheet status "${jobStatus}" → estimate "${propagatedEstimateStatus}" for ${toUpdate.length} record(s)`);
+          broadcastDataChange('estimates', 'updated', { job_uid: visitUid });
         } catch (err) {
           console.error('⚠️ Estimate status propagation failed:', err);
         }
       };
 
       if (existingRecord) {
-        // Show confirmation for update
-        const confirmed = window.confirm(
-          `A job sheet already exists for Vehicle: ${vehicleNo} on Date: ${date}.\n\nDo you want to UPDATE the existing record?`
-        );
-
-        if (confirmed) {
-          await deleteOldLedgerEntries();
-          await dbOperations.update('jobsheets', existingRecord.id, jobSheetData);
-          await addLedgerEntries();
-          await saveJobSheetsToBackend();
-          await propagateToEstimates();
-          toast.success('Job Sheet updated successfully!');
-          await loadRecords();
-        }
+        await dbOperations.update('jobsheets', existingRecord.id, jobSheetData);
+        setCurrentJobId(existingRecord.id);
+        await runLedgerSync(existingRecord.id);
+        await saveJobSheetsToBackend();
+        await propagateToEstimates();
+        toast.success('Job Sheet updated successfully!');
+        await loadRecords();
       } else {
         const newRecord = await dbOperations.insert('jobsheets', jobSheetData);
         if (newRecord?.id) setCurrentJobId(newRecord.id);
-        await addLedgerEntries();
+        await runLedgerSync(newRecord?.id);
         await saveJobSheetsToBackend();
         await propagateToEstimates();
         toast.success('Job Sheet saved successfully!');
@@ -641,12 +722,140 @@ const JobSheetStep = ({ registerOnNext }) => {
 
   // Register auto-save for global Next navigation to Challan
   useEffect(() => {
-    if (typeof registerOnNext === 'function') {
-      registerOnNext(async () => {
-        await saveJobSheet();
-      });
+    if (typeof registerOnNext !== 'function') return;
+    registerOnNext(async () => {
+      const missing = findUnassignedRow();
+      if (missing) {
+        toast.error(missing);
+        const err = new Error(missing);
+        err.code = 'STEP_VALIDATION';
+        throw err;
+      }
+      try {
+        await saveJobSheet({ silentUpdate: true });
+      } catch (err) {
+        console.error('Job sheet save on Next failed:', err);
+      }
+    });
+  }, [registerOnNext, estimateItems, extraWork, jobStatus, discount, currentJobId, jobCtx.vehicleNo, jobCtx.partyName, jobCtx.wheeler, jobCtx.date, jobCtx.jobSheetDate, jobCtx.assignedManager]);
+
+  const handleJobSheetDateChange = (value) => {
+    const next = withJobSheetDate(jobCtx, value);
+    setJobCtx(next);
+    try {
+      const current = JSON.parse(localStorage.getItem('jobsContext') || '{}');
+      localStorage.setItem('jobsContext', JSON.stringify({
+        ...current,
+        jobSheetDate: next.jobSheetDate,
+        jobSheetKey: next.jobSheetKey,
+      }));
+    } catch {
+      /* ignore */
     }
-  }, [registerOnNext, estimateItems, extraWork, jobStatus, discount, currentJobId, jobCtx.vehicleNo, jobCtx.partyName, jobCtx.wheeler, jobCtx.date, jobCtx.assignedManager]);
+  };
+
+  const workOrderSectionEl = (idx) => document.getElementById(`work-order-${idx}`);
+
+  const workOrderCaption = (personName) =>
+    `Work Order - ${jobCtx.vehicleNo || ''} - ${personName}`.replace(/\s+-\s+-/g, ' -');
+
+  const handleSaveAllJpeg = async (people) => {
+    if (!people.length) return;
+    setWaBusy(true);
+    try {
+      for (let i = 0; i < people.length; i += 1) {
+        const p = people[i];
+        toast.message(`JPEG ban rahi hai ${i + 1}/${people.length}`, { id: 'wo-jpeg' });
+        const blob = await buildSectionJpeg(workOrderSectionEl(p.idx));
+        downloadBlob(blob, workOrderFileName(jobCtx.vehicleNo, p.name));
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+      toast.success(`${people.length} Work Order JPEG saved`, { id: 'wo-jpeg' });
+    } catch (error) {
+      console.error('Work order JPEG error:', error);
+      toast.error('JPEG save failed: ' + error.message, { id: 'wo-jpeg' });
+    } finally {
+      setWaBusy(false);
+    }
+  };
+
+  const shareWorkOrderMobile = async (person) => {
+    try {
+      const filename = workOrderFileName(jobCtx.vehicleNo, person.name);
+      const blob = await buildSectionJpeg(workOrderSectionEl(person.idx));
+      const file = new File([blob], filename, { type: 'image/jpeg' });
+      if (typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] })) {
+        try {
+          await navigator.share({ files: [file], text: workOrderCaption(person.name) });
+          return;
+        } catch (err) {
+          if (err?.name === 'AbortError') return;
+        }
+      }
+      downloadBlob(blob, filename);
+      window.open(toWhatsAppLink(person.phone), '_blank');
+    } catch (error) {
+      console.error('Work order share error:', error);
+      toast.error('WhatsApp share failed: ' + error.message);
+    }
+  };
+
+  const askWorkOrderSend = (people) => {
+    const send = people.filter((p) => p.phone);
+    const skipped = people.filter((p) => !p.phone).map((p) => p.name);
+    if (!send.length) {
+      toast.error('Vendor/Labour ka WhatsApp number nahi mila. Vendor/Labour master mein phone add karein.');
+      return;
+    }
+    if (isMobileDevice()) {
+      shareWorkOrderMobile(send[0]);
+      return;
+    }
+    setWaSendQueue({ send, skipped });
+  };
+
+  const runWorkOrderSend = async () => {
+    const queue = waSendQueue;
+    setWaSendQueue(null);
+    if (!queue || waBusy) return;
+    setWaBusy(true);
+    try {
+      const built = [];
+      for (let i = 0; i < queue.send.length; i += 1) {
+        const p = queue.send[i];
+        toast.message(`JPEG ban rahi hai ${i + 1}/${queue.send.length}`, { id: 'wo-jpeg' });
+        const blob = await buildSectionJpeg(workOrderSectionEl(p.idx));
+        built.push({ person: p, blob, filename: workOrderFileName(jobCtx.vehicleNo, p.name) });
+      }
+      toast.dismiss('wo-jpeg');
+
+      if (hasWhatsAppExtension()) {
+        const items = await Promise.all(built.map(async ({ person, blob, filename }) => ({
+          phone: person.phone,
+          name: person.name,
+          filename,
+          mimeType: 'image/jpeg',
+          base64: await blobToBase64(blob),
+          caption: workOrderCaption(person.name),
+        })));
+        const ack = await sendWhatsAppBatch(items, queue.skipped);
+        if (ack.ok) {
+          toast.success(`WhatsApp par ${items.length} work order bheje ja rahe hain. WhatsApp tab band na karein.`);
+          return;
+        }
+        toast.error(`Extension se send nahi hua (${ack.error || 'no reply'}). JPEG download ho rahi hai.`);
+      } else {
+        toast.error('Malwa extension install/reload karein. JPEG download ho rahi hai.');
+      }
+      built.forEach(({ blob, filename }, i) => setTimeout(() => downloadBlob(blob, filename), i * 400));
+      openWhatsAppChat(built[0].person.phone);
+    } catch (error) {
+      console.error('Work order WhatsApp error:', error);
+      toast.error('Work order send failed: ' + error.message, { id: 'wo-jpeg' });
+    } finally {
+      setWaBusy(false);
+    }
+  };
 
   const addExtraWork = () => {
     setExtraWork([
@@ -656,6 +865,7 @@ const JobSheetStep = ({ registerOnNext }) => {
         item: "",
         condition: "OK",
         cost: 0,
+        qty: 1,
         multiplier: 1,
         workOrder: "",
         assignedTo: "",
@@ -675,11 +885,18 @@ const JobSheetStep = ({ registerOnNext }) => {
     setExtraWork((prev) => prev.filter((_, i) => i !== index));
   };
 
-  // Total Calculation
+  // Total Calculation — qty from inspection; multiplier is category factor when qty is present
   const calculateTotal = (item) => {
     const cost = parseFloat(item.cost) || 0;
-    const multiplier = parseFloat(item.multiplier) || 1; // static multiplier
-    return cost * multiplier;
+    const hasExplicitQty =
+      (item?.qty != null && item.qty !== '') ||
+      (item?.quantity != null && item.quantity !== '');
+    if (hasExplicitQty) {
+      const qty = Math.max(1, parseFloat(item.qty ?? item.quantity) || 1);
+      const mult = parseFloat(item.multiplier) || 1;
+      return cost * qty * mult;
+    }
+    return cost * (parseFloat(item.multiplier) || 1);
   };
 
   const estimateSubTotal = estimateItems.reduce((acc, item) => acc + calculateTotal(item), 0);
@@ -711,11 +928,23 @@ const JobSheetStep = ({ registerOnNext }) => {
   useEffect(() => {
     try {
       const raw = localStorage.getItem('jobsContext');
-      if (raw) {
-        const parsed = JSON.parse(raw);
+      const parsed = raw ? JSON.parse(raw) || {} : {};
+      let est = {};
+      try {
+        est = JSON.parse(localStorage.getItem('estimateContext') || '{}') || {};
+      } catch {
+        est = {};
+      }
+      if (raw || est.vehicleNo || est.partyName) {
+        const uid = getJobUid(parsed) || getJobUid(est) || '';
         setJobCtx({
           ...parsed,
-          assignedManager: normalizeAssignedManager(parsed),
+          vehicleNo: parsed.vehicleNo || est.vehicleNo || '',
+          partyName: parsed.partyName || est.partyName || '',
+          date: parsed.date || est.date || '',
+          jobSheetDate: ctxJobSheetDate(parsed),
+          assignedManager: normalizeAssignedManager(parsed) || normalizeAssignedManager(est.assignedManager),
+          ...(uid ? { job_uid: uid, jobUid: uid } : {}),
         });
       }
     } catch {}
@@ -723,30 +952,42 @@ const JobSheetStep = ({ registerOnNext }) => {
 
   return (
     <div className="space-y-6 p-4">
-      <h3 className="text-xl font-bold">Job Sheet</h3>
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="text-xl font-bold">Job Sheet</h3>
+        <DevJobUidChip jobUid={getJobUid(jobCtx)} recordId={currentJobId} label="js" />
+      </div>
 
       {/* Context Header */}
-      {(jobCtx.vehicleNo || jobCtx.partyName) && (
-        <div className="border rounded-lg p-3 shadow bg-gray-50">
-          <div className="grid grid-cols-4 gap-4">
-            <div className="text-sm font-medium">Vehicle: <span className="font-semibold">{jobCtx.vehicleNo}</span></div>
-            <div className="text-sm font-medium">Party: <span className="font-semibold">{jobCtx.partyName}</span></div>
-            <div className="text-sm font-medium">Contact: <span className="font-semibold">{jobCtx.contactNo}</span></div>
-            <div className="text-sm font-medium">
-              Status: 
-              <select
-                value={jobStatus}
-                onChange={(e) => setJobStatus(e.target.value)}
-                className="ml-2 p-1 border rounded font-semibold"
-              >
-                <option value="in-progress">Work in Progress</option>
-                <option value="on-hold">Hold for Material</option>
-              </select>
-            </div>
+      <div className="border rounded-lg p-3 shadow bg-gray-50">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 items-center">
+          <div className="text-sm font-medium">Party Name: <span className="font-semibold">{jobCtx.partyName || '--'}</span></div>
+          <div className="text-sm font-medium">Vehicle No: <span className="font-semibold">{jobCtx.vehicleNo || '--'}</span></div>
+          <div className="text-sm font-medium flex items-center gap-2">
+            Job Sheet Date:
+            <input
+              type="date"
+              value={jobCtx.jobSheetDate || ''}
+              onChange={(e) => handleJobSheetDateChange(e.target.value)}
+              className="p-1 border rounded font-semibold"
+            />
           </div>
-          <AssignedManagerLine manager={jobCtx.assignedManager} className="mt-3" />
+          <div className="text-sm font-medium">Contact: <span className="font-semibold">{jobCtx.contactNo || '--'}</span></div>
+          <div className="text-sm font-medium">
+            Status: 
+            <select
+              value={jobStatus}
+              onChange={(e) => setJobStatus(e.target.value)}
+              className="ml-2 p-1 border rounded font-semibold"
+            >
+              <option value="pending-confirmation">Waiting for Approval</option>
+              <option value="in-progress">Work in Progress</option>
+              <option value="on-hold">Hold for Material</option>
+              <option value="completed">Completed</option>
+            </select>
+          </div>
         </div>
-      )}
+        <AssignedManagerLine manager={jobCtx.assignedManager} className="mt-3" />
+      </div>
 
       {/* Tasks from Inspection */}
       <div className="border rounded-lg p-4 shadow">
@@ -754,6 +995,7 @@ const JobSheetStep = ({ registerOnNext }) => {
           <h4 className="font-semibold">Tasks from Inspection</h4>
         </div>
 
+        <FitZoomPane>
         <div className="overflow-x-auto">
           <table className="w-full text-sm border dark:border-gray-700">
             <thead className="bg-gray-50 dark:bg-gray-800 text-left">
@@ -763,8 +1005,8 @@ const JobSheetStep = ({ registerOnNext }) => {
                 <th className="p-1 border dark:border-gray-700" style={{width: '10%'}}>Cost</th>
                 <th className="p-1 border dark:border-gray-700" style={{width: '8%'}}>Qty</th>
                 <th className="p-1 border dark:border-gray-700" style={{width: '10%'}}>Total</th>
-                <th className="p-1 border dark:border-gray-700" style={{width: '10%'}}>Work Order</th>
-                <th className="p-1 border dark:border-gray-700" style={{width: '12%'}}>Assigned To</th>
+                <th className="p-1 border dark:border-gray-700" style={{width: '10%'}}>Work Order <span className="text-red-500">*</span></th>
+                <th className="p-1 border dark:border-gray-700" style={{width: '12%'}}>Assigned To <span className="text-red-500">*</span></th>
                 <th className="p-1 border dark:border-gray-700" style={{width: '10%'}}>Actions</th>
               </tr>
             </thead>
@@ -809,8 +1051,12 @@ const JobSheetStep = ({ registerOnNext }) => {
                     <td className="p-1">
                       <input
                         type="number"
-                        value={item.multiplier}
-                        onChange={(e) => handleEstimateChange(index, "multiplier", e.target.value)}
+                        min="1"
+                        value={item.qty ?? item.quantity ?? item.multiplier ?? 1}
+                        onChange={(e) => {
+                          const q = Math.max(1, parseInt(e.target.value, 10) || 1);
+                          handleEstimateChange(index, "qty", q);
+                        }}
                         className="w-full bg-transparent border-none outline-none focus:outline-none dark:text-white"
                       />
                     </td>
@@ -914,6 +1160,7 @@ const JobSheetStep = ({ registerOnNext }) => {
             Subtotal (Inspection): ₹{estimateSubTotal.toFixed(2)}
           </div>
         </div>
+        </FitZoomPane>
       </div>
 
       {/* Extra Work Section */}
@@ -930,6 +1177,7 @@ const JobSheetStep = ({ registerOnNext }) => {
           </div>
         </div>
 
+        <FitZoomPane>
         <div className="overflow-visible">
           <table className="w-full text-sm border">
             <thead className="bg-gray-100">
@@ -939,8 +1187,8 @@ const JobSheetStep = ({ registerOnNext }) => {
                 <th className="p-1 border" style={{width: '10%'}}>Cost (₹)</th>
                 <th className="p-1 border" style={{width: '8%'}}>Qty</th>
                 <th className="p-1 border" style={{width: '10%'}}>Total (₹)</th>
-                <th className="p-1 border" style={{width: '10%'}}>Work Order</th>
-                <th className="p-1 border" style={{width: '12%'}}>Assigned To</th>
+                <th className="p-1 border" style={{width: '10%'}}>Work Order <span className="text-red-500">*</span></th>
+                <th className="p-1 border" style={{width: '12%'}}>Assigned To <span className="text-red-500">*</span></th>
                 <th className="p-1 border" style={{width: '10%'}}>Actions</th>
               </tr>
             </thead>
@@ -1000,10 +1248,12 @@ const JobSheetStep = ({ registerOnNext }) => {
                     <td className="p-1">
                       <input
                         type="number"
-                        value={item.multiplier}
-                        onChange={(e) =>
-                          handleExtraWorkChange(index, "multiplier", e.target.value)
-                        }
+                        min="1"
+                        value={item.qty ?? item.quantity ?? item.multiplier ?? 1}
+                        onChange={(e) => {
+                          const q = Math.max(1, parseInt(e.target.value, 10) || 1);
+                          handleExtraWorkChange(index, "qty", q);
+                        }}
                         className="w-full bg-transparent border-none outline-none focus:outline-none"
                       />
                     </td>
@@ -1100,6 +1350,7 @@ const JobSheetStep = ({ registerOnNext }) => {
             </tbody>
           </table>
         </div>
+        </FitZoomPane>
 
         <div className="mt-3 text-right font-semibold">
           Subtotal (Extra Work): ₹{extraWorkSubTotal.toFixed(2)}
@@ -1117,9 +1368,33 @@ const JobSheetStep = ({ registerOnNext }) => {
       </div>
 
       {/* Save Job Sheet Button */}
-      <div className="mt-6 flex justify-end gap-3">
+      <div className="mt-6 flex justify-end gap-3 flex-wrap">
         <button
-          onClick={() => setIsWorkOrderModalOpen(true)}
+          type="button"
+          onClick={() => {
+            const hasLines =
+              (estimateItems || []).some((it) => String(it?.item || it?.description || '').trim()) ||
+              (extraWork || []).some((it) => String(it?.item || it?.description || '').trim());
+            if (!hasLines && !(estimateItems || []).length && !(extraWork || []).length) {
+              toast.error('Material Planning ke liye kam se kam ek Work / Extra Work line chahiye');
+              return;
+            }
+            setIsMaterialPlanningOpen(true);
+          }}
+          className="bg-amber-600 hover:bg-amber-700 text-white px-6 py-3 rounded-lg font-semibold flex items-center gap-2 shadow-md transition-colors"
+        >
+          <ClipboardList className="w-5 h-5" />
+          Material Planning
+        </button>
+        <button
+          onClick={() => {
+            const missing = findUnassignedRow();
+            if (missing) {
+              toast.error(missing);
+              return;
+            }
+            setIsWorkOrderModalOpen(true);
+          }}
           className="bg-green-600 hover:bg-green-700 text-white px-6 py-3 rounded-lg font-semibold flex items-center gap-2 shadow-md transition-colors"
         >
           <FileText className="w-5 h-5" />
@@ -1134,6 +1409,17 @@ const JobSheetStep = ({ registerOnNext }) => {
           </svg>
           Save Job Sheet
         </button>
+        <SendForApprovalButton
+          buildPayload={() => ({
+            request_type: 'job_sheet',
+            vehicle_no: jobCtx.vehicleNo,
+            party_name: jobCtx.partyName,
+            amount: balanceDue,
+            reference_type: 'jobsheets',
+            reference_id: currentJobId || null,
+            message: `Job Sheet approval.\nVehicle: ${jobCtx.vehicleNo || '—'}\nParty: ${jobCtx.partyName || '—'}\nBalance due: ₹${Number(balanceDue || 0).toFixed(2)}`,
+          })}
+        />
       </div>
       {/* Job Search Bar */}
       <div>
@@ -1156,6 +1442,15 @@ const JobSheetStep = ({ registerOnNext }) => {
         onConfirm={() => handleDeleteRecord(deleteConfirmId)}
         title="Delete Job Sheet"
         message="Are you sure you want to delete this job sheet record? This action cannot be undone."
+      />
+
+      <MaterialPlanningModal
+        isOpen={isMaterialPlanningOpen}
+        onClose={() => setIsMaterialPlanningOpen(false)}
+        estimateItems={estimateItems}
+        extraWork={extraWork}
+        jobCtx={jobCtx}
+        jobsheetId={currentJobId}
       />
 
       {/* Work Order Modal */}
@@ -1214,72 +1509,89 @@ const JobSheetStep = ({ registerOnNext }) => {
               }
             };
 
-            const handleSaveAllPDF = async () => {
+            const people = Object.entries(groupedByPerson).map(([personName, data], idx) => ({
+              name: personName,
+              workOrder: data.workOrder,
+              idx,
+              phone: findWorkerPhone(personName, data.workOrder, vendors, labourers),
+            }));
+
+            const handleSaveWorkOrdersToDb = async () => {
               try {
-                const input = document.getElementById('all-work-orders');
-                if (!input) {
-                  toast.error('Work order content not found');
-                  return;
-                }
-                
-                toast.info('Generating PDF... Please wait');
-                
-                // Add padding wrapper for PDF
-                const wrapper = document.createElement('div');
-                wrapper.style.padding = '40px';
-                wrapper.style.backgroundColor = '#ffffff';
-                wrapper.style.position = 'fixed';
-                wrapper.style.left = '-9999px';
-                wrapper.style.top = '0';
-                const clonedContent = input.cloneNode(true);
-                wrapper.appendChild(clonedContent);
-                document.body.appendChild(wrapper);
-                
-                const canvas = await html2canvas(wrapper, {
-                  scale: 3,
-                  useCORS: true,
-                  allowTaint: true,
-                  backgroundColor: '#ffffff',
-                  logging: false,
-                  width: wrapper.scrollWidth,
-                  height: wrapper.scrollHeight
+                toast.info('Saving work orders + ledgers…');
+                // Persist assignments on jobsheet first so MySQL has Vendor/Labour lines
+                let sheetId = currentJobId;
+                const vehicleNo = jobCtx.vehicleNo || '';
+                const date = jobCtx.date || new Date().toISOString().split('T')[0];
+                const payload = buildJobSheetDbPayload({
+                  vehicleNo,
+                  partyName: jobCtx.partyName || '',
+                  wheeler: jobCtx.wheeler || '',
+                  contactNo: jobCtx.contactNo || jobCtx.phone || '',
+                  date,
+                  estimateItems,
+                  extraWork,
+                  estimateSubTotal,
+                  extraWorkSubTotal,
+                  discount,
+                  finalTotal,
+                  jobCtx,
+                  jobStatus,
+                  jobId: jobCtx.jobId || null,
                 });
-                
-                // Remove temporary wrapper
-                document.body.removeChild(wrapper);
-                
-                const imgData = canvas.toDataURL("image/jpeg", 0.95);
-                const pdf = new jsPDF({
-                  orientation: 'portrait',
-                  unit: 'mm',
-                  format: 'a4',
-                  compress: true
-                });
-                
-                const pdfWidth = pdf.internal.pageSize.getWidth();
-                const pdfHeight = pdf.internal.pageSize.getHeight();
-                const imgWidth = pdfWidth;
-                const imgHeight = (canvas.height * pdfWidth) / canvas.width;
-                
-                let heightLeft = imgHeight;
-                let position = 0;
-                
-                pdf.addImage(imgData, 'JPEG', 0, position, imgWidth, imgHeight, undefined, 'FAST');
-                heightLeft -= pdfHeight;
-                
-                while (heightLeft >= 0) {
-                  position = heightLeft - imgHeight;
-                  pdf.addPage();
-                  pdf.addImage(imgData, 'JPEG', 0, position, imgWidth, imgHeight, undefined, 'FAST');
-                  heightLeft -= pdfHeight;
+                const existingSheet = sheetId
+                  ? await dbOperations.getById('jobsheets', sheetId).catch(() => null)
+                  : null;
+                // Unknown existing sheet → treat as pre-cutoff so its old ledger rows keep the old rules
+                const newSheet = sheetId ? Boolean(existingSheet) && isNewJobSheet(existingSheet) : true;
+                const ledgerDateOpts = newSheet
+                  ? {
+                      date: jobCtx.jobSheetDate || existingSheet?.jobsheet_date || localDateString(),
+                      scopeToJobSheet: true,
+                      previousDates: existingSheet?.jobsheet_date ? [existingSheet.jobsheet_date] : [],
+                    }
+                  : { date };
+                if (sheetId) {
+                  await dbOperations.update('jobsheets', sheetId, payload);
+                } else {
+                  const created = await dbOperations.insert('jobsheets', payload);
+                  sheetId = created?.id || null;
+                  if (sheetId) setCurrentJobId(sheetId);
                 }
-                
-                const fileName = `WorkOrders_${jobCtx.vehicleNo || 'NA'}_${new Date().toISOString().split('T')[0]}.pdf`;
-                pdf.save(fileName);
-                toast.success('Work Orders PDF saved successfully!');
+
+                const fresh = await loadVendorsAndLabourers();
+                const ledger = await syncJobSheetLedgers({
+                  estimateItems,
+                  extraWork,
+                  vendors: fresh.vendors?.length ? fresh.vendors : vendors,
+                  labourers: fresh.labourers?.length ? fresh.labourers : labourers,
+                  jobCtx,
+                  jobsheetId: sheetId,
+                  ...ledgerDateOpts,
+                  vehicleNo,
+                });
+
+                const { workOrders } = await persistWorkOrdersFromJobSheet({
+                  jobCtx,
+                  estimateItems,
+                  extraWork,
+                  timelines: workOrderTimelines,
+                  jobsheetId: sheetId,
+                });
+                broadcastDataChange('work_orders', 'created', { count: workOrders.length });
+                broadcastDataChange('om_recent_jobs', 'created', { count: workOrders.length });
+                toast.success(
+                  `${workOrders.length} work order(s) saved` +
+                    (ledger
+                      ? ` · ledger: ${ledger.vendorCount} vendor, ${ledger.labourCount} labour`
+                      : '')
+                );
+                if (ledger?.unmatched?.length) {
+                  toast.error(`Ledger skipped: ${ledger.unmatched.slice(0, 3).join(', ')}`);
+                }
               } catch (error) {
-                console.error('Error generating PDF:', error);
-                toast.error('Failed to save PDF: ' + error.message);
+                console.error(error);
+                toast.error(error.message || 'Failed to save work orders');
               }
             };
 
@@ -1288,12 +1600,44 @@ const JobSheetStep = ({ registerOnNext }) => {
               <>
                 <div id="all-work-orders" className="bg-white" style={{fontSize: '16px'}}>
                   {Object.entries(groupedByPerson).map(([personName, data], personIdx) => (
-                    <div key={personName} className="work-order-section mb-6">
+                    <div key={personName} id={`work-order-${personIdx}`} className="work-order-section mb-6">
                       <div className="header mb-3 pb-2 border-b-2 border-black">
                         <div className="flex justify-between items-center">
                           <div>
-                            <h3 className="font-bold text-gray-800 uppercase" style={{fontSize: '24px'}}>
-                              {personName}
+                            <h3 className="font-bold text-gray-800 uppercase flex flex-wrap items-center gap-x-2" style={{fontSize: '24px'}}>
+                              <span>
+                                {personName}
+                                {people[personIdx]?.phone ? (
+                                  <>
+                                    {', '}
+                                    <a
+                                      href={toWhatsAppLink(people[personIdx].phone)}
+                                      onClick={(e) => handleWhatsAppLinkClick(e, people[personIdx].phone)}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      style={{ color: '#2563eb', textDecoration: 'underline', fontWeight: 600 }}
+                                    >
+                                      {people[personIdx].phone}
+                                    </a>
+                                  </>
+                                ) : null}
+                              </span>
+                              {!people[personIdx]?.phone && (
+                                <span data-html2canvas-ignore="true" className="no-print normal-case text-xs font-medium text-red-500">
+                                  No WhatsApp number
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                data-html2canvas-ignore="true"
+                                disabled={waBusy || !people[personIdx]?.phone}
+                                onClick={() => askWorkOrderSend([people[personIdx]])}
+                                title={people[personIdx]?.phone ? 'Send this work order on WhatsApp' : 'Vendor/Labour master mein phone add karein'}
+                                className="no-print normal-case inline-flex items-center gap-1 rounded bg-[#25D366] px-2 py-1 text-xs font-semibold text-white hover:bg-[#128C7E] disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                <WhatsAppIcon className="h-3.5 w-3.5" />
+                                Send
+                              </button>
                             </h3>
                             <p className="subtitle text-gray-600" style={{fontSize: '16px', marginTop: '4px'}}>
                               {data.workOrder} Work Order
@@ -1328,7 +1672,7 @@ const JobSheetStep = ({ registerOnNext }) => {
                               <td className="border border-black" style={{padding: '6px 8px', fontSize: '16px'}}>{idx + 1}</td>
                               <td className="border border-black" style={{padding: '6px 8px', fontSize: '16px'}}>{item.item || 'N/A'}</td>
                               <td className="border border-black" style={{padding: '6px 8px', fontSize: '16px'}}>{item.category || 'N/A'}</td>
-                              <td className="border border-black text-center" style={{padding: '6px 8px', fontSize: '16px'}}>{item.multiplier || 1}</td>
+                              <td className="border border-black text-center" style={{padding: '6px 8px', fontSize: '16px'}}>{item.qty ?? item.quantity ?? item.multiplier ?? 1}</td>
                               <td className="border border-black" style={{padding: '6px 8px', fontSize: '16px'}}>&nbsp;</td>
                               <td className="border border-black" style={{padding: '4px 6px', fontSize: '14px'}}>
                                 {idx === 0 ? (
@@ -1423,12 +1767,31 @@ const JobSheetStep = ({ registerOnNext }) => {
                       Print Work Orders
                     </button>
                     <button
-                      onClick={handleSaveAllPDF}
-                      className="bg-blue-600 hover:bg-blue-700 text-white px-6 py-3 rounded-lg font-semibold flex items-center gap-2 shadow-md transition-colors"
+                      onClick={handleSaveWorkOrdersToDb}
+                      className="bg-emerald-700 hover:bg-emerald-800 text-white px-6 py-3 rounded-lg font-semibold flex items-center gap-2 shadow-md transition-colors"
                     >
                       <Save className="w-5 h-5" />
-                      Save PDF
+                      Save to Database
                     </button>
+                    <button
+                      onClick={() => handleSaveAllJpeg(people)}
+                      disabled={waBusy}
+                      className="bg-blue-600 hover:bg-blue-700 text-white px-6 py-3 rounded-lg font-semibold flex items-center gap-2 shadow-md transition-colors disabled:opacity-60"
+                    >
+                      <Save className="w-5 h-5" />
+                      Save JPEG
+                    </button>
+                    {!isMobileDevice() && (
+                      <button
+                        onClick={() => askWorkOrderSend(people)}
+                        disabled={waBusy || !people.some((p) => p.phone)}
+                        title={people.some((p) => p.phone) ? 'Send every work order on WhatsApp' : 'Vendor/Labour master mein phone add karein'}
+                        className="bg-[#25D366] hover:bg-[#128C7E] text-white px-6 py-3 rounded-lg font-semibold flex items-center gap-2 shadow-md transition-colors disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        <WhatsAppIcon className="w-5 h-5" />
+                        Send All on WhatsApp
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1445,6 +1808,44 @@ const JobSheetStep = ({ registerOnNext }) => {
             );
           })()}
         </div>
+      </Modal>
+
+      <Modal
+        isOpen={!!waSendQueue}
+        onClose={() => setWaSendQueue(null)}
+        title="Send Work Orders on WhatsApp"
+        size="md"
+      >
+        {waSendQueue && (
+          <div className="space-y-4 text-sm">
+            <p>Confirm karne par extension in sabko apne aap WhatsApp par work order (JPEG) bhej dega:</p>
+            <ul className="space-y-1 rounded-lg border border-gray-200 p-3 dark:border-gray-700">
+              {waSendQueue.send.map((p) => (
+                <li key={p.name} className="flex justify-between gap-3">
+                  <span className="font-semibold">{p.name}</span>
+                  <span className="text-gray-500">+91 {String(p.phone).replace(/\D/g, '').slice(-10)}</span>
+                </li>
+              ))}
+            </ul>
+            {waSendQueue.skipped.length > 0 && (
+              <p className="text-red-600">
+                Number nahi mila, skip honge: {waSendQueue.skipped.join(', ')}
+              </p>
+            )}
+            <p className="text-xs text-gray-500">
+              Bhejte waqt WhatsApp Web tab band na karein. Har work order mein lagbhag 10 second lagenge.
+            </p>
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" onClick={() => setWaSendQueue(null)}>Cancel</Button>
+              <Button
+                onClick={runWorkOrderSend}
+                className="!bg-[#25D366] hover:!bg-[#128C7E] text-white"
+              >
+                Confirm &amp; Send ({waSendQueue.send.length})
+              </Button>
+            </div>
+          </div>
+        )}
       </Modal>
 
       <datalist id="categories-list-extra">

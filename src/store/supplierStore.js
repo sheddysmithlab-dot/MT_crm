@@ -13,8 +13,6 @@ import {
   getSupplierSummary,
   uploadSupplierDocument
 } from '@/utils/supplierModuleHelpers';
-import { apiListOrLocal } from '@/utils/apiEntityStore';
-
 // Store constants
 const SUPPLIER_STORE = 'suppliers';
 
@@ -29,8 +27,8 @@ const useSupplierStore = create((set, get) => ({
 
   fetchSuppliers: async () => {
     try {
-      set({ loading: true, error: null });
-      const data = await apiListOrLocal('suppliers', () => dbOperations.getAll(SUPPLIER_STORE));
+      set((s) => ({ loading: !(s.suppliers && s.suppliers.length), error: null }));
+      const data = await dbOperations.getAll(SUPPLIER_STORE);
       set({ suppliers: data || [], loading: false });
       return data;
     } catch (error) {

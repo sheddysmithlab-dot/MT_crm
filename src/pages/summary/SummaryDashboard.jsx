@@ -23,6 +23,7 @@ import { dbOperations } from '@/lib/db';
 const SummaryDashboard = () => {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(true);
+  const [loadedOnce, setLoadedOnce] = useState(false);
   const [dateRange, setDateRange] = useState({
     startDate: new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().split('T')[0],
     endDate: new Date().toISOString().split('T')[0],
@@ -56,6 +57,7 @@ const SummaryDashboard = () => {
       toast.error('Failed to load dashboard data');
     } finally {
       setLoading(false);
+      setLoadedOnce(true);
     }
   };
 
@@ -326,7 +328,7 @@ const SummaryDashboard = () => {
     },
   ];
 
-  if (loading) {
+  if (loading && !loadedOnce) {
     return (
       <div className="space-y-6">
         <Card>

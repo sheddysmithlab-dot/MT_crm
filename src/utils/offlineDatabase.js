@@ -410,7 +410,7 @@ class OfflineDatabaseManager {
     const filePath = `${this.backupPath}${fileName}`;
 
     // In Electron environment
-    if (window.electron && window.electron.fs) {
+    if (window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron && window.electron.fs) {
       try {
         await window.electron.fs.writeFile(filePath, JSON.stringify(data, null, 2));
         console.log(`💾 Saved ${fileName} to ${filePath}`);
@@ -449,7 +449,7 @@ class OfflineDatabaseManager {
     const fileName = `${config.name}_backup.json`;
     const filePath = `${this.backupPath}${fileName}`;
 
-    if (window.electron && window.electron.fs) {
+    if (window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron && window.electron.fs) {
       try {
         const fileContent = await window.electron.fs.readFile(filePath);
         const data = JSON.parse(fileContent);

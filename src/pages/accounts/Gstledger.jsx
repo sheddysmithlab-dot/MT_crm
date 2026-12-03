@@ -3,10 +3,12 @@ import Card from '@/components/ui/Card';
 import Button from '@/components/ui/Button';
 import Modal from '@/components/ui/Modal';
 import { Download, Edit2, FileText, Printer } from 'lucide-react';
+import SendForApprovalButton from '@/components/approvals/SendForApprovalButton';
 import { toast } from 'sonner';
 import { dbOperations } from '@/lib/db';
 import { exportToCSV, exportToPDF, formatCurrency, formatDate } from '@/utils/exportHelpers';
 import { openPrintPreview, PRINT_PRESETS } from '@/utils/printHelpers';
+import { isInvoiceGstStopped, resolveInvoiceGstBreakdown } from '@/utils/invoiceTotals';
 
 // Convert a "YYYY-MM" month string into the first and last calendar day of
 // that month. Uses local date parts (no toISOString) so the last day is never
@@ -26,6 +28,58 @@ const getMonthDateRange = (monthStr) => {
   };
 };
 
+// The API decodes JSON-looking strings, so the stored value may arrive as an
+// object (MySQL) or a JSON string (local cache / legacy rows).
+const parseOpeningBalanceValue = (raw) => {
+  const empty = { month: '', igst: 0, cgst: 0, sgst: 0, locked: false };
+  if (raw === undefined || raw === null || raw === '') return empty;
+  let obj = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      // Legacy single numeric value — keep it as the CGST component.
+      return { ...empty, cgst: parseFloat(raw) || 0 };
+    }
+  }
+  if (obj && typeof obj === 'object') {
+    return {
+      month: obj.month || '',
+      igst: parseFloat(obj.igst) || 0,
+      cgst: parseFloat(obj.cgst) || 0,
+      sgst: parseFloat(obj.sgst) || 0,
+      locked: !!(obj.locked === true || obj.locked === 1 || obj.locked === '1' || obj.locked === 'true'),
+    };
+  }
+  return { ...empty, cgst: parseFloat(obj) || 0 };
+};
+
+const openingBaseTotal = (cfg) =>
+  (parseFloat(cfg?.igst) || 0) + (parseFloat(cfg?.cgst) || 0) + (parseFloat(cfg?.sgst) || 0);
+
+/** Output GST for one sell invoice — never trust wiped `tax` alone. */
+const invoiceOutputGst = (inv) => resolveInvoiceGstBreakdown(inv).tax || 0;
+
+/** Input GST for one purchase invoice. */
+const purchaseInputGst = (p) => parseFloat(p?.gst_amount) || 0;
+
+/** List every YYYY-MM from `fromMonth` inclusive to `toMonth` exclusive. */
+const monthsBetween = (fromMonth, toMonth) => {
+  if (!fromMonth || !toMonth || toMonth <= fromMonth) return [];
+  const out = [];
+  let [y, m] = fromMonth.split('-').map(Number);
+  const [ty, tm] = toMonth.split('-').map(Number);
+  while (y < ty || (y === ty && m < tm)) {
+    out.push(`${y}-${String(m).padStart(2, '0')}`);
+    m += 1;
+    if (m > 12) {
+      m = 1;
+      y += 1;
+    }
+  }
+  return out;
+};
+
 const Gstledger = () => {
   const [entries, setEntries] = useState([]);
   const [selectedMonth, setSelectedMonth] = useState(() => {
@@ -39,13 +93,24 @@ const Gstledger = () => {
     outputGST: 0,
     netGST: 0
   });
-  const [openingBalances, setOpeningBalances] = useState({ month: '', igst: 0, cgst: 0, sgst: 0 });
+  const [openingBalances, setOpeningBalances] = useState({
+    month: '',
+    igst: 0,
+    cgst: 0,
+    sgst: 0,
+    locked: false,
+  });
   const [isBalanceModalOpen, setIsBalanceModalOpen] = useState(false);
-  const [tempOpeningBalances, setTempOpeningBalances] = useState({ month: '', igst: 0, cgst: 0, sgst: 0 });
+  const [tempOpeningBalances, setTempOpeningBalances] = useState({
+    month: '',
+    igst: 0,
+    cgst: 0,
+    sgst: 0,
+    locked: false,
+  });
 
-  // Carry-forward opening balance for the currently selected month: the anchor
-  // month's base (IGST+CGST+SGST) plus the net GST of every month between the
-  // anchor month and the selected month. Computed in loadGSTEntries.
+  // Carry-forward opening for selected month:
+  //   August locked base + Σ (Output − Input) for each prior month after the anchor.
   const [openingBalance, setOpeningBalance] = useState(0);
 
   useEffect(() => {
@@ -57,32 +122,18 @@ const Gstledger = () => {
     try {
       const settings = await dbOperations.getAll('settings') || [];
       const gstSetting = settings.find(s => s.key === 'gst_opening_balance');
-      let parsed = { month: '', igst: 0, cgst: 0, sgst: 0 };
-      if (gstSetting?.value !== undefined && gstSetting?.value !== null) {
-        try {
-          const obj = JSON.parse(gstSetting.value);
-          if (obj && typeof obj === 'object') {
-            parsed = {
-              month: obj.month || '',
-              igst: parseFloat(obj.igst) || 0,
-              cgst: parseFloat(obj.cgst) || 0,
-              sgst: parseFloat(obj.sgst) || 0,
-            };
-          }
-        } catch {
-          // Legacy single numeric value — keep it as the CGST component.
-          parsed = { month: '', igst: 0, cgst: parseFloat(gstSetting.value) || 0, sgst: 0 };
-        }
-      }
-      setOpeningBalances(parsed);
+      setOpeningBalances(parseOpeningBalanceValue(gstSetting?.value));
     } catch (error) {
       console.error('Error loading opening balance:', error);
-      setOpeningBalances({ month: '', igst: 0, cgst: 0, sgst: 0 });
+      setOpeningBalances({ month: '', igst: 0, cgst: 0, sgst: 0, locked: false });
     }
   };
 
   const saveOpeningBalance = async () => {
     try {
+      if (openingBalances.locked && !window.confirm('August opening balance LOCKED hai. Phir bhi overwrite karna hai?')) {
+        return;
+      }
       const settings = await dbOperations.getAll('settings') || [];
       const gstSetting = settings.find(s => s.key === 'gst_opening_balance');
       const normalized = {
@@ -90,28 +141,38 @@ const Gstledger = () => {
         igst: parseFloat(tempOpeningBalances.igst) || 0,
         cgst: parseFloat(tempOpeningBalances.cgst) || 0,
         sgst: parseFloat(tempOpeningBalances.sgst) || 0,
+        // Once saved from this screen with a month set, treat as locked carry-forward base.
+        locked: tempOpeningBalances.locked !== false,
       };
+      if (!normalized.month) {
+        toast.error('Opening Balance Month select karo');
+        return;
+      }
       const value = JSON.stringify(normalized);
 
       if (gstSetting) {
         await dbOperations.update('settings', gstSetting.id, {
           ...gstSetting,
-          value
+          value,
+          description: 'Locked GST opening balance (carry-forward anchor)',
         });
       } else {
         await dbOperations.insert('settings', {
           key: 'gst_opening_balance',
           value,
-          description: 'Opening GST Balance'
+          description: 'Locked GST opening balance (carry-forward anchor)',
         });
       }
 
       setOpeningBalances(normalized);
       setIsBalanceModalOpen(false);
-      toast.success('Opening balance updated successfully');
+      toast.success(
+        `Opening GST locked for ${normalized.month} · ₹${openingBaseTotal(normalized).toLocaleString('en-IN')}`
+      );
+      await loadGSTEntries();
     } catch (error) {
       console.error('Error saving opening balance:', error);
-      toast.error('Failed to save opening balance');
+      toast.error(`Failed to save opening balance: ${error?.message || 'unknown error'}`);
     }
   };
 
@@ -121,8 +182,8 @@ const Gstledger = () => {
       
       // Load Data
       const [purchases, invoices, customers, suppliers] = await Promise.all([
-        dbOperations.getAll('purchases'),
-        dbOperations.getAll('invoices'),
+        dbOperations.getAll('purchases', { forceRefresh: true }),
+        dbOperations.getAll('invoices', { forceRefresh: true }),
         dbOperations.getAll('customers'),
         dbOperations.getAll('suppliers')
       ]);
@@ -182,42 +243,31 @@ const Gstledger = () => {
           };
         });
 
-      // Load Sell Invoices (Output GST)
-      const sellEntries = (invoices || [])
+      // Load Sell Invoices (Output GST). Stopped invoices stay out until released.
+      const gstInvoices = (invoices || []).filter((inv) => !isInvoiceGstStopped(inv));
+      const sellEntries = gstInvoices
         .filter(inv => {
           if (!inv.invoice_date && !inv.date) return false;
           const invDate = inv.invoice_date || inv.date;
           return invDate >= dateRange.from && invDate <= dateRange.to;
         })
         .map(inv => {
-          const taxableAmount = parseFloat(inv.subtotal) || 0;
-          const totalGST = parseFloat(inv.tax) || 0;
-          const isIgst = isIgstType(inv.gst_type);
+          // Recover taxable/tax from items or bill total when MySQL tax columns are 0.
+          const breakdown = resolveInvoiceGstBreakdown(inv);
+          const isIgst = isIgstType(breakdown.gstType || inv.gst_type);
 
-          let cgst = 0;
-          let sgst = 0;
-          let igst = 0;
-
-          if (isIgst) {
-            igst = totalGST;
-          } else {
-            // CGST+SGST split
-            cgst = totalGST / 2;
-            sgst = totalGST / 2;
-          }
-          
           return {
             date: inv.invoice_date || inv.date,
             type: 'Sale',
             partyName: inv.party_name || inv.customer_name || 'N/A',
             invoiceNo: inv.invoice_no || inv.invoice_number || inv.vehicle_no || '-',
-            taxableAmount,
-            cgst,
-            sgst,
-            igst,
-            totalGST,
+            taxableAmount: breakdown.taxable,
+            cgst: breakdown.cgst,
+            sgst: breakdown.sgst,
+            igst: breakdown.igst,
+            totalGST: breakdown.tax,
             gstType: isIgst ? 'IGST' : 'CGST+SGST',
-            gstNumber: customerMap[inv.customer_id]?.gstin || '-',
+            gstNumber: customerMap[inv.customer_id]?.gstin || customerMap[inv.customerId]?.gstin || '-',
             isInput: false
           };
         });
@@ -229,58 +279,51 @@ const Gstledger = () => {
 
       setEntries(allEntries);
 
-      // Calculate summary
+      // Calculate summary for SELECTED month
+      // Net = Output − Input  (payable positive / credit negative)
       const inputGST = purchaseEntries.reduce((sum, e) => sum + (e.totalGST || 0), 0);
       const outputGST = sellEntries.reduce((sum, e) => sum + (e.totalGST || 0), 0);
       const netGST = outputGST - inputGST;
 
       setSummary({ inputGST, outputGST, netGST });
 
-      // ----- Carry-forward opening balance for the selected month -----
-      // Read the anchor config (month + IGST/CGST/SGST set by the user).
+      // ----- Carry-forward opening balance -----
+      // Locked August base + continuous Σ(Output−Input) for each prior month.
       const cfgRow = (settingsRows || []).find(s => s.key === 'gst_opening_balance');
-      let cfg = { month: '', igst: 0, cgst: 0, sgst: 0 };
-      if (cfgRow?.value) {
-        try {
-          const obj = JSON.parse(cfgRow.value);
-          if (obj && typeof obj === 'object') {
-            cfg = {
-              month: obj.month || '',
-              igst: parseFloat(obj.igst) || 0,
-              cgst: parseFloat(obj.cgst) || 0,
-              sgst: parseFloat(obj.sgst) || 0,
-            };
-          }
-        } catch {
-          cfg = { month: '', igst: 0, cgst: parseFloat(cfgRow.value) || 0, sgst: 0 };
-        }
-      }
+      const cfg = parseOpeningBalanceValue(cfgRow?.value);
+      setOpeningBalances(cfg);
 
-      const anchorBase = cfg.igst + cfg.cgst + cfg.sgst;
-      let effectiveOpening = anchorBase;
+      const anchorBase = openingBaseTotal(cfg);
+      let effectiveOpening = 0;
       if (cfg.month) {
-        const anchorStart = `${cfg.month}-01`;
-        const selStart = dateRange.from;
-        if (selStart < anchorStart) {
-          // Selected month is before the opening-balance month → nothing yet.
+        if (selectedMonth < cfg.month) {
           effectiveOpening = 0;
+        } else if (selectedMonth === cfg.month) {
+          // Anchor month itself starts at the locked opening.
+          effectiveOpening = anchorBase;
         } else {
-          // Net GST of every month from the anchor month up to (but not
-          // including) the selected month, carried forward into the opening.
-          const priorOutput = (invoices || []).reduce((sum, inv) => {
-            const d = inv.invoice_date || inv.date;
-            return d && d >= anchorStart && d < selStart ? sum + (parseFloat(inv.tax) || 0) : sum;
-          }, 0);
-          const priorInput = (purchases || []).reduce((sum, p) => {
-            return p.invoice_date && p.invoice_date >= anchorStart && p.invoice_date < selStart
-              ? sum + (parseFloat(p.gst_amount) || 0)
-              : sum;
-          }, 0);
-          effectiveOpening = anchorBase + (priorOutput - priorInput);
+          // Closing of previous month = opening + net of every month from anchor..prev
+          const priorMonths = monthsBetween(cfg.month, selectedMonth);
+          let carried = anchorBase;
+          for (const mk of priorMonths) {
+            const range = getMonthDateRange(mk);
+            const monthOutput = (gstInvoices || []).reduce((sum, inv) => {
+              const d = inv.invoice_date || inv.date;
+              return d && d >= range.from && d <= range.to ? sum + invoiceOutputGst(inv) : sum;
+            }, 0);
+            const monthInput = (purchases || []).reduce((sum, p) => {
+              return p.invoice_date && p.invoice_date >= range.from && p.invoice_date <= range.to
+                ? sum + purchaseInputGst(p)
+                : sum;
+            }, 0);
+            carried += monthOutput - monthInput;
+          }
+          effectiveOpening = carried;
         }
+      } else {
+        effectiveOpening = anchorBase;
       }
       setOpeningBalance(effectiveOpening);
-
     } catch (error) {
       console.error('Error loading GST entries:', error);
       toast.error('Failed to load GST entries');
@@ -457,13 +500,17 @@ const Gstledger = () => {
           <div className="flex gap-2">
             <Button
               onClick={() => {
-                setTempOpeningBalances({ ...openingBalances, month: openingBalances.month || selectedMonth });
+                setTempOpeningBalances({
+                  ...openingBalances,
+                  month: openingBalances.month || selectedMonth,
+                  locked: openingBalances.locked !== false,
+                });
                 setIsBalanceModalOpen(true);
               }}
               variant="outline"
             >
               <Edit2 className="w-4 h-4 mr-2" />
-              Opening Balance
+              {openingBalances.locked ? 'Opening (Locked)' : 'Opening Balance'}
             </Button>
             <Button
               onClick={handlePrint}
@@ -489,6 +536,14 @@ const Gstledger = () => {
               <Download className="w-4 h-4 mr-2" />
               Export CSV
             </Button>
+            <SendForApprovalButton
+              buildPayload={() => ({
+                request_type: 'gst_report',
+                subject: `GST Report · ${selectedMonth || 'month'}`,
+                message: `GST ledger report approval for month ${selectedMonth || '—'}.\nEntries: ${entries.length}`,
+                data_json: { month: selectedMonth, entryCount: entries.length },
+              })}
+            />
 
           </div>
         </div>
@@ -511,9 +566,21 @@ const Gstledger = () => {
         {/* Summary Cards */}
         <div className="grid grid-cols-5 gap-4 mb-6">
           <div className="bg-yellow-50 dark:bg-yellow-900/20 p-4 rounded-lg border border-yellow-200 dark:border-yellow-800">
-            <p className="text-sm text-gray-600 dark:text-gray-400">Opening Balance</p>
+            <p className="text-sm text-gray-600 dark:text-gray-400">
+              Opening Balance
+              {openingBalances.month ? (
+                <span className="ml-1 text-[10px] font-semibold uppercase text-yellow-700 dark:text-yellow-300">
+                  {selectedMonth === openingBalances.month
+                    ? `(base ${openingBalances.month})`
+                    : `(cf from ${openingBalances.month})`}
+                </span>
+              ) : null}
+            </p>
             <p className="text-2xl font-bold text-yellow-600 dark:text-yellow-400">
               ₹{openingBalance.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            </p>
+            <p className="text-[11px] text-gray-500 mt-1">
+              Closing = Opening + Output − Input
             </p>
           </div>
           <div className="bg-blue-50 dark:bg-blue-900/20 p-4 rounded-lg border border-blue-200 dark:border-blue-800">
@@ -542,7 +609,7 @@ const Gstledger = () => {
           </div>
         </div>
 
-        {loading ? (
+        {loading && !entries.length ? (
           <div className="text-center py-4">
             <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-brand-red mx-auto"></div>
             <p className="text-gray-500 dark:text-gray-400 mt-4">Loading GST entries...</p>
@@ -635,6 +702,13 @@ const Gstledger = () => {
         title="Edit Opening GST Balance"
       >
         <div className="space-y-4">
+          {openingBalances.locked ? (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
+              Locked base: <strong>{openingBalances.month || '—'}</strong> · ₹
+              {openingBaseTotal(openingBalances).toLocaleString('en-IN')} — har next month
+              Opening = previous Closing (Output − Input continuous carry-forward).
+            </div>
+          ) : null}
           <div>
             <label className="block text-sm font-medium text-gray-700 dark:text-dark-text-secondary mb-2">
               Opening Balance Month
@@ -643,10 +717,12 @@ const Gstledger = () => {
               type="month"
               value={tempOpeningBalances.month || ''}
               onChange={(e) => setTempOpeningBalances({ ...tempOpeningBalances, month: e.target.value })}
-              className="w-full p-2 border border-gray-300 rounded-lg bg-white dark:bg-dark-card dark:border-gray-600 dark:text-dark-text"
+              disabled={!!openingBalances.locked}
+              className="w-full p-2 border border-gray-300 rounded-lg bg-white dark:bg-dark-card dark:border-gray-600 dark:text-dark-text disabled:opacity-60"
             />
             <p className="text-xs text-gray-500 mt-1">
-              Ye opening balance is month se shuru hoga aur har agle month mein carry-forward hoga.
+              Ye opening balance is month se shuru hoga aur har agle month mein carry-forward hoga
+              (Opening → +Output −Input → Closing → next Opening).
             </p>
           </div>
           <div className="grid grid-cols-3 gap-3">
@@ -659,7 +735,8 @@ const Gstledger = () => {
                 value={tempOpeningBalances.igst}
                 onChange={(e) => setTempOpeningBalances({ ...tempOpeningBalances, igst: parseFloat(e.target.value) || 0 })}
                 step="0.01"
-                className="w-full p-2 border border-gray-300 rounded-lg bg-white dark:bg-dark-card dark:border-gray-600 dark:text-dark-text"
+                disabled={!!openingBalances.locked}
+                className="w-full p-2 border border-gray-300 rounded-lg bg-white dark:bg-dark-card dark:border-gray-600 dark:text-dark-text disabled:opacity-60"
                 placeholder="0"
               />
             </div>
@@ -672,7 +749,8 @@ const Gstledger = () => {
                 value={tempOpeningBalances.cgst}
                 onChange={(e) => setTempOpeningBalances({ ...tempOpeningBalances, cgst: parseFloat(e.target.value) || 0 })}
                 step="0.01"
-                className="w-full p-2 border border-gray-300 rounded-lg bg-white dark:bg-dark-card dark:border-gray-600 dark:text-dark-text"
+                disabled={!!openingBalances.locked}
+                className="w-full p-2 border border-gray-300 rounded-lg bg-white dark:bg-dark-card dark:border-gray-600 dark:text-dark-text disabled:opacity-60"
                 placeholder="0"
               />
             </div>
@@ -685,26 +763,37 @@ const Gstledger = () => {
                 value={tempOpeningBalances.sgst}
                 onChange={(e) => setTempOpeningBalances({ ...tempOpeningBalances, sgst: parseFloat(e.target.value) || 0 })}
                 step="0.01"
-                className="w-full p-2 border border-gray-300 rounded-lg bg-white dark:bg-dark-card dark:border-gray-600 dark:text-dark-text"
+                disabled={!!openingBalances.locked}
+                className="w-full p-2 border border-gray-300 rounded-lg bg-white dark:bg-dark-card dark:border-gray-600 dark:text-dark-text disabled:opacity-60"
                 placeholder="0"
               />
             </div>
           </div>
+          <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-dark-text-secondary cursor-pointer">
+            <input
+              type="checkbox"
+              checked={tempOpeningBalances.locked !== false}
+              onChange={(e) => setTempOpeningBalances({ ...tempOpeningBalances, locked: e.target.checked })}
+              disabled={!!openingBalances.locked}
+              className="h-4 w-4 accent-brand-red"
+            />
+            Lock this opening as permanent carry-forward base
+          </label>
           <div className="flex justify-between items-center px-1">
             <span className="text-sm font-medium text-gray-700 dark:text-dark-text-secondary">Total Opening Balance</span>
             <span className="text-base font-bold text-gray-900 dark:text-dark-text">
-              ₹{((parseFloat(tempOpeningBalances.igst) || 0) + (parseFloat(tempOpeningBalances.cgst) || 0) + (parseFloat(tempOpeningBalances.sgst) || 0)).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              ₹{openingBaseTotal(tempOpeningBalances).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </span>
           </div>
           <p className="text-xs text-gray-500 mt-1">
-            This represents the GST balance at the start of the period
+            This represents the GST balance at the start of the anchor month.
           </p>
           <div className="flex justify-end gap-2 mt-4">
             <Button variant="secondary" onClick={() => setIsBalanceModalOpen(false)}>
               Cancel
             </Button>
-            <Button onClick={saveOpeningBalance}>
-              Save Balance
+            <Button onClick={saveOpeningBalance} disabled={!!openingBalances.locked}>
+              {openingBalances.locked ? 'Locked' : 'Save & Lock'}
             </Button>
           </div>
         </div>

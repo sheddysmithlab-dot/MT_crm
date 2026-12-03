@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
+import useBackgroundRefresh from '@/hooks/useBackgroundRefresh';
 import { useNavigate } from 'react-router-dom';
 import useVendorStore from '@/store/vendorStore';
 import Card from '@/components/ui/Card';
@@ -7,13 +8,27 @@ import Modal from '@/components/ui/Modal';
 import ConfirmModal from '@/components/ui/ConfirmModal';
 import { toast } from 'sonner';
 import { PlusCircle, Download, FileText, Edit, Trash2, Search, Receipt, Save, X } from 'lucide-react';
+import SendForApprovalButton from '@/components/approvals/SendForApprovalButton';
+import AccountPeriodLockButton, { usePartyPeriodLock } from '@/components/accounts/AccountPeriodLockButton';
+import { monthLabel } from '@/utils/accountPeriodLock';
 import { jsPDF } from 'jspdf';
-import html2canvas from 'html2canvas';
+import { html2canvasExport } from '@/utils/printHelpers';
 import autoTable from 'jspdf-autotable';
 import { dbOperations } from '@/lib/db';
 import { subscribeToEntity, broadcastDataChange } from '@/utils/dataSync';
 import { VoucherForm } from '@/pages/accounts/Voucher';
 import { handlePaymentFocus, handlePaymentBlur, validateDecimalInput } from '@/utils/inputValidation';
+import { ledgerDebit, ledgerCredit, normalizeLedgerEntry, normalizeLedgerEntries } from '@/utils/ledgerAmounts';
+import { computeVendorPeriodBalances, formatLedgerDate, ledgerCalendarDate } from '@/utils/vendorLedgerBalance';
+import DevJobUidChip from '@/components/DevJobUidChip';
+import { getJobUid } from '@/utils/jobUid';
+import {
+  deleteLinkedVendorPayment,
+  findVoucherForLedgerEntry,
+  isVendorPaymentLedger,
+  updateLinkedVendorPayment,
+  upsertLinkedVendorPayment,
+} from '@/utils/vendorPaymentSync';
 
 const sortEntriesChronologically = (entries = []) =>
   [...entries].sort((a, b) => {
@@ -63,19 +78,27 @@ const getWeekDates = (date) => {
 const ManualEntryForm = ({ vendorId, entry, onSave, onCancel }) => {
   const isEditMode = !!entry; // Check if editing existing entry
   
-  const [formData, setFormData] = useState(
-    entry || {
-      entry_date: new Date().toISOString().split('T')[0],
-      vehicle_no: '',
-      owner_name: '',
-      work: '',
-      particulars: '',
-      category: '',
-      debit_amount: '',
-      credit_amount: '',
-      notes: '',
+  const [formData, setFormData] = useState(() => {
+    if (!entry) {
+      return {
+        entry_date: new Date().toISOString().split('T')[0],
+        vehicle_no: '',
+        owner_name: '',
+        work: '',
+        particulars: '',
+        category: '',
+        debit_amount: '',
+        credit_amount: '',
+        notes: '',
+      };
     }
-  );
+    const n = normalizeLedgerEntry(entry);
+    return {
+      ...n,
+      debit_amount: n.debit_amount || '',
+      credit_amount: n.credit_amount || '',
+    };
+  });
 
   const debitAmountRef = useRef(null);
   const creditAmountRef = useRef(null);
@@ -120,6 +143,8 @@ const ManualEntryForm = ({ vendorId, entry, onSave, onCancel }) => {
       vendor_id: vendorId,
       debit_amount: debitAmount,
       credit_amount: creditAmount,
+      debit: debitAmount,
+      credit: creditAmount,
       particulars: formData.work // Auto-set particulars from work
     };
     onSave(dataToSave);
@@ -307,10 +332,25 @@ const VendorLedgerTab = () => {
     return formatDateLocal(new Date(now.getFullYear(), now.getMonth(), 1));
   });
   const [customEndDate, setCustomEndDate] = useState(() => formatDateLocal(new Date()));
+  const lockPeriod =
+    dateRangeMode === 'month'
+      ? selectedMonth
+      : dateRangeMode === 'week'
+        ? String(currentWeekStart || '').slice(0, 7)
+        : String(customStartDate || selectedMonth).slice(0, 7);
+  const { locked: accountMonthLocked, isDateLocked } = usePartyPeriodLock(
+    'vendor',
+    selectedVendorId,
+    lockPeriod
+  );
 
   const [filters, setFilters] = useState({
     categorySearch: '',
   });
+
+  const selectedVendorOpening =
+    vendors.find((v) => String(v.id) === String(selectedVendorId))?.opening_balance ?? null;
+  const fetchLedgerRef = useRef(null);
 
   useEffect(() => {
     fetchVendors();
@@ -324,7 +364,7 @@ const VendorLedgerTab = () => {
       setLedgerEntries([]);
       setVendorVouchers([]);
     }
-  }, [selectedVendorId, filters.categorySearch, dateRangeMode, currentWeekStart, selectedMonth, customStartDate, customEndDate]);
+  }, [selectedVendorId, selectedVendorOpening, filters.categorySearch, dateRangeMode, currentWeekStart, selectedMonth, customStartDate, customEndDate]);
 
   const getActiveDateRange = () => {
     if (dateRangeMode === 'month') {
@@ -351,28 +391,12 @@ const VendorLedgerTab = () => {
 
   const { startDate: activeStartDate, endDate: activeEndDate } = getActiveDateRange();
 
-  // Auto-refresh when page becomes visible or focused
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (!document.hidden && selectedVendorId) {
-        fetchLedgerEntries();
-      }
-    };
-
-    const handleFocus = () => {
-      if (selectedVendorId) {
-        fetchLedgerEntries();
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', handleFocus);
-
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', handleFocus);
-    };
-  }, [selectedVendorId, filters.categorySearch, dateRangeMode, currentWeekStart, selectedMonth, customStartDate, customEndDate]);
+  // Silent, throttled background refresh when the tab regains focus
+  // Arrow wrapper: fetchLedgerEntries is a const declared further down (TDZ at render time)
+  useBackgroundRefresh(() => fetchLedgerEntries(), {
+    enabled: Boolean(selectedVendorId),
+    deps: [selectedVendorId, filters.categorySearch, dateRangeMode, currentWeekStart, selectedMonth, customStartDate, customEndDate],
+  });
 
   // Listen for voucher changes from Accounts module
   useEffect(() => {
@@ -382,7 +406,7 @@ const VendorLedgerTab = () => {
         console.log('[VendorLedger] Voucher change detected for current vendor, refreshing...');
         // Immediate refresh
         setTimeout(() => {
-          fetchLedgerEntries();
+          fetchLedgerRef.current?.();
           fetchVendorVouchers();
         }, 100);
       }
@@ -397,7 +421,7 @@ const VendorLedgerTab = () => {
       console.log('[VendorLedger] Ledger entry event received:', action, data);
       if (data?.vendor_id === selectedVendorId) {
         console.log('[VendorLedger] Ledger entry change detected for current vendor, refreshing...');
-        setTimeout(() => fetchLedgerEntries(), 100);
+        setTimeout(() => fetchLedgerRef.current?.(), 100);
       }
     });
 
@@ -410,104 +434,100 @@ const VendorLedgerTab = () => {
       console.log('[VendorLedger] Vendor event received:', action, data);
       if (data?.id === selectedVendorId && action === 'update') {
         console.log('[VendorLedger] Current vendor updated, refreshing...');
-        setTimeout(() => fetchLedgerEntries(), 100);
+        setTimeout(() => fetchLedgerRef.current?.(), 100);
       }
     });
 
     return () => unsubscribe();
   }, [selectedVendorId]);
 
-  // Add polling for real-time updates every 3 seconds
-  useEffect(() => {
-    if (!selectedVendorId) return;
-
-    const pollInterval = setInterval(() => {
-      fetchLedgerEntries(true); // Pass silent flag to prevent loading indicator
-      fetchVendorVouchers();
-    }, 3000); // Faster polling for real-time feel
-
-    return () => clearInterval(pollInterval);
-  }, [selectedVendorId, filters.categorySearch, dateRangeMode, currentWeekStart, selectedMonth, customStartDate, customEndDate]);
+  const autoMonthForVendorRef = useRef(null);
 
   const fetchLedgerEntries = async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      let data;
+      // Always wait for MySQL on primary load. Dexie "localReady" + 30m TTL used to
+      // return stale IndexedDB forever, so SQL/job-sheet credits never appeared even
+      // after online corrections — soft refresh updates Dexie but never re-renders UI.
       try {
-        data = await dbOperations.getByIndex('vendor_ledger_entries', 'vendor_id', selectedVendorId);
-      } catch (indexError) {
-        console.warn('Index not available, using fallback:', indexError);
-        // Fallback: get all entries and filter manually
-        const allEntries = await dbOperations.getAll('vendor_ledger_entries');
-        data = allEntries.filter(entry => entry.vendor_id === selectedVendorId);
+        // Bust full-local-ready so force path cannot be short-circuited by stale flag
+        localStorage.removeItem('malwa_crm_full_local_ready_v2');
+      } catch {
+        /* ignore */
       }
+      const allEntries = silent
+        ? await dbOperations.getAll('vendor_ledger_entries', { skipRefresh: true })
+        : await dbOperations.refreshFromApi('vendor_ledger_entries');
+      let data = normalizeLedgerEntries(
+        (Array.isArray(allEntries) ? allEntries : []).filter(
+          (entry) => String(entry.vendor_id || '') === String(selectedVendorId)
+        )
+      );
       
-      data = Array.isArray(data) ? data : [];
-      
-      // Fetch voucher payment modes for debit entries
-      const allVouchers = await dbOperations.getAll('vouchers');
+      // Fetch voucher payment modes for debit entries (local cache only — no soft-refresh storm)
+      const allVouchers = await dbOperations.getAll('vouchers', { skipRefresh: true });
       const voucherMap = {};
       allVouchers.forEach(v => {
-        voucherMap[v.id] = v.payment_mode;
+        if (v?.id && v.payment_mode) voucherMap[v.id] = v.payment_mode;
       });
       
-      // Add payment_mode to entries that reference vouchers
+      // Prefer voucher map, but never wipe SQL payment_mode with null
       data = data.map(entry => {
         if (entry.reference_type === 'voucher' && entry.reference_id) {
           return {
             ...entry,
-            payment_mode: voucherMap[entry.reference_id] || null
+            payment_mode: voucherMap[entry.reference_id] || entry.payment_mode || null
           };
         }
         return entry;
       });
 
-      const selectedVendor = vendors.find((v) => v.id === selectedVendorId);
-      const baseOpeningBalance = parseFloat(selectedVendor?.opening_balance || 0);
+      const selectedVendor = vendors.find((v) => String(v.id) === String(selectedVendorId));
       const chronologicalEntries = sortEntriesChronologically(data);
-      // Resolve each entry to the SAME calendar date the table shows. The table
-      // renders dates via new Date(...).toLocaleDateString (local time), so an
-      // entry stored with a time/timezone stamp (e.g. "2026-05-31T18:30:00Z",
-      // which is 01-Jun in IST) must be filtered as that local date too —
-      // otherwise it shows in one month but is counted in another.
-      const entryDateOf = (entry) => {
-        const raw = entry?.entry_date;
-        if (!raw) return '';
-        const parsed = new Date(raw);
-        return Number.isNaN(parsed.getTime()) ? String(raw).slice(0, 10) : formatDateLocal(parsed);
-      };
 
-      const computedOpeningBalance = activeStartDate
-        ? chronologicalEntries
-            .filter((entry) => entryDateOf(entry) < activeStartDate)
-            .reduce(
-              (balance, entry) =>
-                balance + (parseFloat(entry.credit_amount) || 0) - (parseFloat(entry.debit_amount) || 0),
-              baseOpeningBalance
-            )
-        : baseOpeningBalance;
-
-      setPeriodOpeningBalance(computedOpeningBalance);
-      setHasPreviousBalanceHistory(
-        Boolean(activeStartDate) &&
-          chronologicalEntries.some((entry) => entryDateOf(entry) < activeStartDate)
-      );
-
-      let filteredData = [...chronologicalEntries].sort((a, b) => String(b.entry_date).localeCompare(String(a.entry_date)));
-      if (activeStartDate) {
-        filteredData = filteredData.filter((e) => entryDateOf(e) >= activeStartDate);
-      }
-      if (activeEndDate) {
-        filteredData = filteredData.filter((e) => entryDateOf(e) <= activeEndDate);
+      // Default month is "today" but this vendor may have no rows there yet — jump
+      // once to the latest month that actually has ledger rows.
+      if (
+        !silent &&
+        dateRangeMode === 'month' &&
+        selectedVendorId &&
+        autoMonthForVendorRef.current !== selectedVendorId &&
+        chronologicalEntries.length > 0
+      ) {
+        const inSelectedMonth = chronologicalEntries.some((entry) => {
+          const d = ledgerCalendarDate(entry);
+          return d && (!activeStartDate || d >= activeStartDate) && (!activeEndDate || d <= activeEndDate);
+        });
+        if (!inSelectedMonth) {
+          const latestDate = chronologicalEntries.reduce((max, entry) => {
+            const d = ledgerCalendarDate(entry);
+            return d > max ? d : max;
+          }, '');
+          const latestMonth = latestDate.slice(0, 7);
+          if (latestMonth && latestMonth !== selectedMonth) {
+            autoMonthForVendorRef.current = selectedVendorId;
+            setSelectedMonth(latestMonth);
+            return;
+          }
+        }
+        autoMonthForVendorRef.current = selectedVendorId;
       }
 
-      if (filters.categorySearch) {
-        filteredData = filteredData.filter((entry) =>
-          entry.category?.toLowerCase().includes(filters.categorySearch.toLowerCase())
-        );
-      }
+      // Previous = opening + every real row before this month.
+      // Net = previous + this month. Next month's previous equals this net.
+      // Opening-mirror debits are excluded so they cannot cancel the opening
+      // when the calendar rolls into the next month.
+      const period = computeVendorPeriodBalances({
+        entries: chronologicalEntries,
+        openingBalance: selectedVendor?.opening_balance,
+        startDate: activeStartDate,
+        endDate: activeEndDate,
+        categorySearch: filters.categorySearch,
+      });
 
-      setLedgerEntries(filteredData);
+      setPeriodOpeningBalance(period.previousBalance);
+      setHasPreviousBalanceHistory(period.hasPreviousHistory);
+      setLedgerEntries(period.periodEntries);
     } catch (error) {
       console.error('Error fetching ledger entries:', error);
       if (!silent) toast.error('Failed to load ledger entries: ' + error.message);
@@ -516,10 +536,12 @@ const VendorLedgerTab = () => {
     }
   };
 
+  fetchLedgerRef.current = fetchLedgerEntries;
+
   const fetchVendorVouchers = async () => {
     if (!selectedVendorId) return;
     try {
-      const allVouchers = await dbOperations.getAll('vouchers');
+      const allVouchers = await dbOperations.getAll('vouchers', { skipRefresh: true });
       const filtered = allVouchers.filter(
         v => v.payee_type === 'vendor' && v.payee_id === selectedVendorId
       );
@@ -531,20 +553,34 @@ const VendorLedgerTab = () => {
 
   const handleAddEntry = async (entryData) => {
     try {
-      const newEntry = await dbOperations.insert('vendor_ledger_entries', {
-        ...entryData,
-        entry_type: 'manual',
-      });
-
-      // Broadcast change for real-time updates
-      broadcastDataChange('vendor_ledger_entries', 'add', { ...newEntry, vendor_id: selectedVendorId });
-
-      toast.success('Manual entry added successfully!');
+      const debitAmount = parseFloat(entryData.debit_amount || entryData.debit || 0) || 0;
+      const creditAmount = parseFloat(entryData.credit_amount || entryData.credit || 0) || 0;
+      if (debitAmount > 0 && creditAmount === 0) {
+        const vendor = vendors.find((v) => String(v.id) === String(selectedVendorId));
+        await upsertLinkedVendorPayment({
+          vendorId: selectedVendorId,
+          vendorName: vendor?.name || '',
+          date: entryData.entry_date,
+          amount: debitAmount,
+          paymentMode: entryData.payment_mode || 'cash',
+          particulars: entryData.work || entryData.particulars || 'Payment',
+          notes: entryData.notes || '',
+        });
+        toast.success('Payment added to vendor ledger and locked to a voucher');
+      } else {
+        const newEntry = await dbOperations.insert('vendor_ledger_entries', {
+          ...entryData,
+          entry_type: 'manual',
+        });
+        broadcastDataChange('vendor_ledger_entries', 'add', { ...newEntry, vendor_id: selectedVendorId });
+        toast.success('Manual entry added successfully!');
+      }
       setIsModalOpen(false);
       fetchLedgerEntries();
+      fetchVendorVouchers();
     } catch (error) {
       console.error('Error adding entry:', error);
-      toast.error('Failed to add entry');
+      toast.error(error?.message || 'Failed to add entry');
     }
   };
 
@@ -561,6 +597,10 @@ const VendorLedgerTab = () => {
   const startAddNewRow = () => {
     if (!selectedVendorId) {
       toast.error('Please select a vendor first');
+      return;
+    }
+    if (accountMonthLocked) {
+      toast.error(`This account is locked for ${monthLabel(lockPeriod)}. Unlock to add entries.`);
       return;
     }
     cancelInlineWorkEdit();
@@ -590,6 +630,10 @@ const VendorLedgerTab = () => {
       toast.error('Either Debit or Credit amount must be greater than 0.');
       return;
     }
+    if (isDateLocked(newEntryData.entry_date)) {
+      toast.error(`This account is locked for ${monthLabel(newEntryData.entry_date)}. Unlock to add entries.`);
+      return;
+    }
 
     await handleAddEntry({
       vendor_id: selectedVendorId,
@@ -602,6 +646,8 @@ const VendorLedgerTab = () => {
       category: '',
       debit_amount: debitAmount,
       credit_amount: creditAmount,
+      debit: debitAmount,
+      credit: creditAmount,
       notes: '',
     });
 
@@ -611,26 +657,45 @@ const VendorLedgerTab = () => {
 
   const handleEditEntry = async (entryData) => {
     try {
-      await dbOperations.update('vendor_ledger_entries', editingEntry.id, entryData);
-
-      // Broadcast change for real-time updates
-      broadcastDataChange('vendor_ledger_entries', 'update', { ...entryData, id: editingEntry.id, vendor_id: selectedVendorId });
-
+      const debitAmount = parseFloat(entryData.debit_amount || entryData.debit || 0) || 0;
+      const creditAmount = parseFloat(entryData.credit_amount || entryData.credit || 0) || 0;
+      if (isVendorPaymentLedger({ ...editingEntry, ...entryData }) || (debitAmount > 0 && creditAmount === 0)) {
+        const vendor = vendors.find((v) => String(v.id) === String(selectedVendorId));
+        await upsertLinkedVendorPayment({
+          vendorId: selectedVendorId,
+          vendorName: vendor?.name || '',
+          date: entryData.entry_date || editingEntry.entry_date,
+          amount: debitAmount,
+          paymentMode: entryData.payment_mode || editingEntry.payment_mode || 'cash',
+          particulars: entryData.work || entryData.particulars || editingEntry.work || 'Payment',
+          notes: entryData.notes || '',
+          voucherId: editingEntry.reference_id || null,
+          ledgerId: editingEntry.id,
+        });
+      } else {
+        await dbOperations.update('vendor_ledger_entries', editingEntry.id, entryData);
+        broadcastDataChange('vendor_ledger_entries', 'update', { ...entryData, id: editingEntry.id, vendor_id: selectedVendorId });
+      }
       toast.success('Entry updated successfully!');
       setIsModalOpen(false);
       setEditingEntry(null);
       fetchLedgerEntries();
+      fetchVendorVouchers();
     } catch (error) {
       console.error('Error updating entry:', error);
-      toast.error('Failed to update entry.');
+      toast.error(error?.message || 'Failed to update entry.');
     }
   };
 
   const startInlineWorkEdit = (entry) => {
+    if (isDateLocked(entry.entry_date || entry.date)) {
+      toast.error(`This account is locked for ${monthLabel(entry.entry_date)}. Unlock to edit.`);
+      return;
+    }
     setInlineEditingEntryId(entry.id);
     setInlineEditingWork(entry.work || entry.particulars || '');
-    setInlineEditingDebit(entry.debit_amount?.toString() || '');
-    setInlineEditingCredit(entry.credit_amount?.toString() || '');
+    setInlineEditingDebit(ledgerDebit(entry).toString());
+    setInlineEditingCredit(ledgerCredit(entry).toString());
   };
 
   const cancelInlineWorkEdit = () => {
@@ -662,19 +727,37 @@ const VendorLedgerTab = () => {
         particulars: work,
         debit_amount: debitAmount,
         credit_amount: creditAmount,
+        debit: debitAmount,
+        credit: creditAmount,
       };
 
-      await dbOperations.update('vendor_ledger_entries', entry.id, {
-        work,
-        particulars: work,
-        debit_amount: debitAmount,
-        credit_amount: creditAmount,
-      });
-
-      broadcastDataChange('vendor_ledger_entries', 'update', {
-        ...updatedEntry,
-        vendor_id: selectedVendorId,
-      });
+      if (debitAmount > 0 && creditAmount === 0) {
+        const vendor = vendors.find((v) => String(v.id) === String(selectedVendorId));
+        await upsertLinkedVendorPayment({
+          vendorId: selectedVendorId,
+          vendorName: vendor?.name || '',
+          date: entry.entry_date,
+          amount: debitAmount,
+          paymentMode: entry.payment_mode || 'cash',
+          particulars: work,
+          notes: entry.notes || '',
+          voucherId: entry.reference_id || null,
+          ledgerId: entry.id,
+        });
+      } else {
+        await dbOperations.update('vendor_ledger_entries', entry.id, {
+          work,
+          particulars: work,
+          debit_amount: debitAmount,
+          credit_amount: creditAmount,
+          debit: debitAmount,
+          credit: creditAmount,
+        });
+        broadcastDataChange('vendor_ledger_entries', 'update', {
+          ...updatedEntry,
+          vendor_id: selectedVendorId,
+        });
+      }
 
       setLedgerEntries((prev) =>
         prev.map((ledgerEntry) =>
@@ -691,110 +774,86 @@ const VendorLedgerTab = () => {
 
   const handleDeleteEntry = async () => {
     try {
-      await dbOperations.delete('vendor_ledger_entries', entryToDelete.id);
-
-      // Broadcast change for real-time updates
-      broadcastDataChange('vendor_ledger_entries', 'delete', { id: entryToDelete.id, vendor_id: selectedVendorId });
-
+      if (isVendorPaymentLedger(entryToDelete) || entryToDelete?.reference_type === 'voucher') {
+        await deleteLinkedVendorPayment({
+          ledgerId: entryToDelete.id,
+          voucherId: entryToDelete.reference_id || null,
+        });
+      } else {
+        await dbOperations.delete('vendor_ledger_entries', entryToDelete.id);
+        broadcastDataChange('vendor_ledger_entries', 'delete', { id: entryToDelete.id, vendor_id: selectedVendorId });
+      }
       toast.success('Entry deleted successfully!');
       setIsDeleteModalOpen(false);
       setEntryToDelete(null);
       fetchLedgerEntries();
+      fetchVendorVouchers();
     } catch (error) {
       console.error('Error deleting entry:', error);
-      toast.error('Failed to delete entry.');
+      toast.error(error?.message || 'Failed to delete entry.');
     }
   };
 
   const handleSaveVoucher = async (voucherData) => {
     try {
-      // Generate voucher number
-      const allVouchers = await dbOperations.getAll('vouchers');
-      const voucherNo = `VCH-${String(allVouchers.length + 1).padStart(5, '0')}`;
-      
-      const voucherRecord = {
-        ...voucherData,
-        voucher_no: voucherNo,
-        amount: parseFloat(voucherData.amount),
-        created_at: new Date().toISOString(),
-        id: `v_${Date.now()}`,
-      };
-
-      // Save voucher
-      await dbOperations.insert('vouchers', voucherRecord);
-
-      // Create ledger entry for vendor (DEBIT - payment made to vendor)
-      if (voucherData.payee_type === 'vendor' && voucherData.payee_id) {
-        const ledgerEntry = {
-          id: `vle_${Date.now()}`,
-          vendor_id: voucherData.payee_id,
-          entry_date: voucherData.voucher_date,
-          vehicle_no: '',
-          owner_name: '',
-          work: voucherData.particulars || 'Payment Voucher',
-          particulars: voucherData.particulars || 'Payment Voucher',
-          category: 'Payment',
-          debit_amount: parseFloat(voucherData.amount),
-          credit_amount: 0,
-          reference_type: 'voucher',
-          reference_id: voucherRecord.id,
-          entry_type: 'voucher',
-          notes: voucherData.notes || '',
-          created_at: new Date().toISOString(),
-        };
-        
-        await dbOperations.insert('vendor_ledger_entries', ledgerEntry);
-      }
-
-      toast.success('Voucher created and added to vendor ledger!');
-      
-      // Broadcast data change
-      broadcastDataChange('voucher', 'created', {
-        voucher: voucherRecord,
-        payee_type: voucherData.payee_type,
-        payee_id: voucherData.payee_id
+      await upsertLinkedVendorPayment({
+        vendorId: voucherData.payee_id || selectedVendorId,
+        vendorName: voucherData.payee_name || vendors.find((v) => String(v.id) === String(selectedVendorId))?.name || '',
+        date: voucherData.voucher_date,
+        amount: voucherData.amount,
+        paymentMode: voucherData.payment_mode || 'cash',
+        particulars: voucherData.particulars || 'Payment Voucher',
+        notes: voucherData.notes || '',
+        voucherNo: voucherData.voucher_no || '',
       });
-
+      toast.success('Voucher locked to vendor ledger (no double entry)');
       setIsVoucherModalOpen(false);
       fetchLedgerEntries();
       fetchVendorVouchers();
     } catch (error) {
       console.error('Error saving voucher:', error);
-      toast.error('Failed to save voucher');
+      toast.error(error?.message || 'Failed to save voucher');
     }
   };
 
   const handleEditVoucher = async (entry) => {
-    // Load the voucher from database
-    if (entry.reference_id) {
-      try {
-        console.log('Trying to load voucher with ID:', entry.reference_id);
-        
-        // Get all vouchers and find the matching one
-        const allVouchers = await dbOperations.getAll('vouchers');
-        console.log('Total vouchers in database:', allVouchers.length);
-        
-        const voucher = allVouchers.find(v => v.id === entry.reference_id);
-        
-        if (voucher) {
-          console.log('Voucher found:', voucher);
-          setEditingVoucher(voucher);
-          setIsVoucherModalOpen(true);
-        } else {
-          console.error('Voucher not found with ID:', entry.reference_id);
-          console.log('Available voucher IDs:', allVouchers.map(v => v.id));
-          toast.error('Voucher not found in database');
-        }
-      } catch (err) {
-        console.error('Error loading voucher:', err);
-        toast.error('Failed to load voucher: ' + err.message);
+    try {
+      const voucher = await findVoucherForLedgerEntry(entry);
+      if (voucher) {
+        setEditingVoucher(voucher);
+        setIsVoucherModalOpen(true);
+        return;
       }
-    } else {
+      if (isVendorPaymentLedger(entry)) {
+        const vendor = vendors.find((v) => String(v.id) === String(selectedVendorId));
+        const pair = await upsertLinkedVendorPayment({
+          vendorId: selectedVendorId,
+          vendorName: vendor?.name || '',
+          date: entry.entry_date,
+          amount: entry.debit_amount ?? entry.debit,
+          paymentMode: entry.payment_mode || 'cash',
+          particulars: entry.work || entry.particulars || 'Payment',
+          notes: entry.notes || '',
+          ledgerId: entry.id,
+          voucherId: entry.reference_id || null,
+        });
+        setEditingVoucher(pair.voucher);
+        setIsVoucherModalOpen(true);
+        fetchVendorVouchers();
+        return;
+      }
       toast.error('No voucher reference found in this entry');
+    } catch (err) {
+      console.error('Error loading voucher:', err);
+      toast.error('Failed to load voucher: ' + err.message);
     }
   };
 
   const openDeleteModal = (entry) => {
+    if (isDateLocked(entry.entry_date || entry.date)) {
+      toast.error(`This account is locked for ${monthLabel(entry.entry_date)}. Unlock to delete.`);
+      return;
+    }
     setEntryToDelete(entry);
     setIsDeleteModalOpen(true);
   };
@@ -807,10 +866,16 @@ const VendorLedgerTab = () => {
     const openingBalance = periodOpeningBalance;
     let balance = openingBalance;
     const runningBalanceMap = new Map();
-    const chronologicalEntries = sortEntriesChronologically(ledgerEntries);
+    const chronologicalEntries = [...ledgerEntries].sort((a, b) => {
+      const dateCompare = ledgerCalendarDate(a).localeCompare(ledgerCalendarDate(b));
+      if (dateCompare !== 0) return dateCompare;
+      const createdCompare = String(a.created_at || '').localeCompare(String(b.created_at || ''));
+      if (createdCompare !== 0) return createdCompare;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
 
     chronologicalEntries.forEach((entry) => {
-      balance += parseFloat(entry.credit_amount || 0) - parseFloat(entry.debit_amount || 0);
+      balance += ledgerCredit(entry) - ledgerDebit(entry);
       runningBalanceMap.set(entry, balance);
     });
 
@@ -827,19 +892,15 @@ const VendorLedgerTab = () => {
   // (ledgerEntries is sorted descending, so picking an array index here is unsafe).
   const currentBalance =
     periodOpeningBalance +
-    ledgerEntries.reduce(
-      (sum, entry) =>
-        sum + (parseFloat(entry.credit_amount) || 0) - (parseFloat(entry.debit_amount) || 0),
-      0
-    );
+    ledgerEntries.reduce((sum, entry) => sum + ledgerCredit(entry) - ledgerDebit(entry), 0);
 
   // ============ SUMMARY CARDS CALCULATION ============
   // Opening balance is previous closing balance before selected start date
   const openingBalance = periodOpeningBalance;
   
   // Calculate totals from ALL entries (not just current month)
-  const totalDebit = ledgerEntries.reduce((sum, e) => sum + (parseFloat(e.debit_amount) || 0), 0);
-  const totalCredit = ledgerEntries.reduce((sum, e) => sum + (parseFloat(e.credit_amount) || 0), 0);
+  const totalDebit = ledgerEntries.reduce((sum, e) => sum + ledgerDebit(e), 0);
+  const totalCredit = ledgerEntries.reduce((sum, e) => sum + ledgerCredit(e), 0);
   
   // Net Balance = Opening + Total Credits - Total Debits
   // Positive = We owe vendor, Negative = Vendor owes us
@@ -848,16 +909,7 @@ const VendorLedgerTab = () => {
   const openingBalanceLabel = openingBalance > 0 ? 'Payable' : openingBalance < 0 ? 'Receivable' : '';
   const netBalanceLabel = netBalance > 0 ? 'Payable' : netBalance < 0 ? 'Receivable' : '';
 
-  const formatDateForDisplay = (dateValue, shortYear = false) => {
-    if (!dateValue) return '-';
-    const date = new Date(dateValue);
-    if (Number.isNaN(date.getTime())) return '-';
-    return date.toLocaleDateString('en-GB', {
-      day: '2-digit',
-      month: '2-digit',
-      year: shortYear ? '2-digit' : 'numeric',
-    });
-  };
+  const formatDateForDisplay = (dateValue, shortYear = false) => formatLedgerDate(dateValue, shortYear);
 
   const formatAmountPlain = (value, blankWhenZero = false) => {
     const amount = parseFloat(value || 0);
@@ -991,7 +1043,7 @@ const VendorLedgerTab = () => {
 
       const pageWidthPx = 1120;
       const pageHeightPx = 792;
-      const toCanvas = async (el) => html2canvas(el, {
+      const toCanvas = async (el) => html2canvasExport(el, {
         scale: 3,
         useCORS: true,
         backgroundColor: '#ffffff',
@@ -1262,29 +1314,14 @@ const VendorLedgerTab = () => {
           voucher={editingVoucher}
           onSave={async (voucherData) => {
             if (editingVoucher) {
-              // Update mode
+              // Update mode — keep voucher + ledger locked together
               try {
-                await dbOperations.update('vouchers', editingVoucher.id, voucherData);
-                
-                // Also update the ledger entry
-                const ledgerEntries = await dbOperations.getAll('vendor_ledger_entries');
-                const matchingEntry = ledgerEntries.find(
-                  e => e.reference_type === 'voucher' && e.reference_id === editingVoucher.id
-                );
-                
-                if (matchingEntry) {
-                  await dbOperations.update('vendor_ledger_entries', matchingEntry.id, {
-                    ...matchingEntry,
-                    entry_date: voucherData.voucher_date,
-                    debit_amount: parseFloat(voucherData.amount),
-                    particulars: voucherData.particulars,
-                    work: voucherData.particulars || 'Payment Voucher',
-                    notes: voucherData.notes || '',
-                  });
-                }
-                
+                await updateLinkedVendorPayment(editingVoucher.id, {
+                  ...voucherData,
+                  payee_type: 'vendor',
+                  payee_id: voucherData.payee_id || selectedVendorId,
+                });
                 toast.success('Voucher updated successfully');
-                broadcastDataChange('voucher', 'update', { ...voucherData, id: editingVoucher.id });
                 setIsVoucherModalOpen(false);
                 setEditingVoucher(null);
                 await fetchLedgerEntries();
@@ -1518,7 +1555,7 @@ const VendorLedgerTab = () => {
           <div className="flex flex-wrap items-center gap-2">
             <Button
               onClick={startAddNewRow}
-              disabled={!selectedVendorId || isAddingNew}
+              disabled={!selectedVendorId || isAddingNew || accountMonthLocked}
             >
               <PlusCircle className="h-4 w-4 mr-2" />
               Add Manual Entry
@@ -1548,7 +1585,21 @@ const VendorLedgerTab = () => {
               <FileText className="h-4 w-4 mr-2" />
               Save PDF
             </Button>
-
+            <SendForApprovalButton
+              buildPayload={() => ({
+                request_type: 'vendor_ledger',
+                party_name: selectedVendor?.name,
+                reference_type: 'vendors',
+                reference_id: selectedVendorId || null,
+                message: `Vendor ledger approval.\nVendor: ${selectedVendor?.name || '—'}\nPlease review ledger / settlement.`,
+              })}
+            />
+            <AccountPeriodLockButton
+              partyType="vendor"
+              partyId={selectedVendorId}
+              partyName={selectedVendor?.name || ''}
+              period={lockPeriod}
+            />
 
           </div>
 
@@ -1622,7 +1673,7 @@ const VendorLedgerTab = () => {
             </>
           )}
 
-          {loading ? (
+          {loading && !ledgerEntries.length ? (
             <div className="flex items-center justify-center py-4">
               <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-brand-red"></div>
               <span className="ml-3 text-gray-600 dark:text-dark-text-secondary">Loading entries...</span>
@@ -1738,10 +1789,13 @@ const VendorLedgerTab = () => {
                           className="border-b dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800/50 transition-colors"
                         >
                           <td className="py-1 px-2 text-gray-700 dark:text-dark-text-secondary">
-                            {new Date(entry.entry_date).toLocaleDateString('en-GB')}
+                            {formatDateForDisplay(entry.entry_date)}
                           </td>
                           <td className="py-1 px-2 text-gray-900 dark:text-dark-text font-medium">
-                            {entry.vehicle_no || '-'}
+                            <div className="flex flex-col gap-0.5">
+                              <span>{entry.vehicle_no || '-'}</span>
+                              <DevJobUidChip jobUid={getJobUid(entry)} recordId={entry.reference_id} label="ref" />
+                            </div>
                           </td>
                           <td className="py-1 px-2 text-gray-900 dark:text-dark-text font-medium">
                             {entry.wheeler || '-'}
@@ -1769,7 +1823,7 @@ const VendorLedgerTab = () => {
                                 autoFocus
                                 className="w-full min-w-[220px] px-2 py-1 text-sm border rounded-md bg-white dark:bg-dark-card dark:border-gray-600 dark:text-dark-text focus:ring-2 focus:ring-brand-red"
                               />
-                            ) : parseFloat(entry.debit_amount || 0) > 0 && entry.payment_mode
+                            ) : ledgerDebit(entry) > 0 && entry.payment_mode
                               ? <span className="inline-flex items-center px-2.5 py-1 rounded-md text-xs font-semibold bg-purple-100 dark:bg-purple-900/30 text-purple-700 dark:text-purple-300 border border-purple-300 dark:border-purple-700">
                                   💳 {entry.payment_mode.toUpperCase()}
                                 </span>
@@ -1784,8 +1838,8 @@ const VendorLedgerTab = () => {
                                 placeholder="0"
                                 className="w-20 px-2 py-1 text-sm border rounded-md bg-white dark:bg-dark-card dark:border-gray-600 dark:text-dark-text focus:ring-2 focus:ring-red-500 text-right"
                               />
-                            ) : parseFloat(entry.debit_amount || 0) > 0
-                              ? `₹${parseFloat(entry.debit_amount).toLocaleString('en-IN', {
+                            ) : ledgerDebit(entry) > 0
+                              ? `₹${ledgerDebit(entry).toLocaleString('en-IN', {
                                   minimumFractionDigits: 2,
                                 })}`
                               : '-'}
@@ -1799,8 +1853,8 @@ const VendorLedgerTab = () => {
                                 placeholder="0"
                                 className="w-20 px-2 py-1 text-sm border rounded-md bg-white dark:bg-dark-card dark:border-gray-600 dark:text-dark-text focus:ring-2 focus:ring-green-500 text-right"
                               />
-                            ) : parseFloat(entry.credit_amount || 0) > 0
-                              ? `₹${parseFloat(entry.credit_amount).toLocaleString('en-IN', {
+                            ) : ledgerCredit(entry) > 0
+                              ? `₹${ledgerCredit(entry).toLocaleString('en-IN', {
                                   minimumFractionDigits: 2,
                                 })}`
                               : '-'}
@@ -1830,6 +1884,7 @@ const VendorLedgerTab = () => {
                                 <Button
                                   variant="ghost"
                                   className="p-2 h-auto"
+                                  disabled={isDateLocked(entry.entry_date || entry.date)}
                                   onClick={() => {
                                     if (entry.reference_type === 'voucher' && entry.reference_id) {
                                       handleEditVoucher(entry);
@@ -1845,6 +1900,7 @@ const VendorLedgerTab = () => {
                               <Button
                                 variant="ghost"
                                 className="p-2 h-auto"
+                                disabled={isDateLocked(entry.entry_date || entry.date)}
                                 onClick={() => openDeleteModal(entry)}
                                 title="Delete Entry"
                               >
@@ -1860,6 +1916,11 @@ const VendorLedgerTab = () => {
                           <p className="text-gray-500 dark:text-dark-text-secondary">
                             No entries found for the selected filters
                           </p>
+                          {dateRangeMode === 'month' && (
+                            <p className="text-xs text-amber-600 dark:text-amber-400 mt-1">
+                              Tip: job-sheet / payment rows may be in another month — try Jun/Jul 2026 or Custom range.
+                            </p>
+                          )}
                         </td>
                       </tr>
                     ) : null}
@@ -1871,10 +1932,10 @@ const VendorLedgerTab = () => {
                           Totals:
                         </td>
                         <td className="py-1 px-2 text-right text-red-600 dark:text-red-400 font-bold text-lg">
-                          ₹{entriesWithBalance.reduce((sum, e) => sum + (parseFloat(e.debit_amount) || 0), 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                          ₹{entriesWithBalance.reduce((sum, e) => sum + ledgerDebit(e), 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                         </td>
                         <td className="py-1 px-2 text-right text-green-600 dark:text-green-400 font-bold text-lg">
-                          ₹{entriesWithBalance.reduce((sum, e) => sum + (parseFloat(e.credit_amount) || 0), 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                          ₹{entriesWithBalance.reduce((sum, e) => sum + ledgerCredit(e), 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                         </td>
                         <td className="py-1 px-2"></td>
                       </tr>

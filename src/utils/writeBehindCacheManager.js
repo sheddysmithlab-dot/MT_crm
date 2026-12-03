@@ -26,25 +26,16 @@
  * - Proper module path resolution based on backend structure
  */
 
+import { LEGACY_C_DRIVE_SYNC_ENABLED } from '@/utils/disableLegacyCDriveSync';
 import { db, dbOperations, liveQuery } from '@/lib/db.js';
 
 // Helper functions for Electron FS API compatibility
 // Try new cache API first (from preload.cjs), fall back to fs API (from preload.js)
 const getElectronFS = () => {
-  console.log('🔍 [CACHE-MANAGER] Detecting Electron APIs:');
-  console.log('  - window.electron:', !!window.electron);
-  console.log('  - window.electron?.cache:', !!window.electron?.cache);
-  console.log('  - window.electron?.fs:', !!window.electron?.fs);
-  console.log('  - window.electron?.cache?.ensureDir:', typeof window.electron?.cache?.ensureDir);
-  console.log('  - window.electron?.cache?.readFile:', typeof window.electron?.cache?.readFile);
-  console.log('  - window.electron?.cache?.writeFile:', typeof window.electron?.cache?.writeFile);
-  console.log('  - window.electron?.ensureDir:', typeof window.electron?.ensureDir);
-  console.log('  - window.malwaCRM:', !!window.malwaCRM);
-  
   return {
     ensureDir: window.electron?.cache?.ensureDir || window.electron?.fs?.ensureDir || window.electron?.ensureDir,
-    readFile: window.electron?.cache?.readFile || window.electron?.fs?.readFile,
-    writeFile: window.electron?.cache?.writeFile || window.electron?.fs?.writeFile,
+    readFile: (window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.cache?.readFile) || (window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.readFile),
+    writeFile: (window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.cache?.writeFile) || (window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile),
     appendFile: window.electron?.cache?.appendFile || window.electron?.fs?.appendFile,
     deleteFile: window.electron?.cache?.deleteFile || window.electron?.fs?.deleteFile,
     pathExists: window.electron?.cache?.pathExists || window.electron?.fs?.pathExists,
@@ -77,7 +68,7 @@ class WriteBehindCacheManager {
       labour: ['labour', 'labour_ledger_entries', 'labour_attendance', 'weekly_balances'],
       supplier: ['suppliers', 'supplier_ledger_entries', 'supplier_products'],
       inventory: ['inventory_categories', 'inventory_items', 'stock_movements'],
-      accounts: ['accounts', 'vouchers', 'gstledger', 'gst_ledger', 'purchase_challans', 'purchase_challan_items', 'sellchallan', 'sell_challans', 'sell_challan_items', 'journal_entries', 'journal_lines', 'gst_accounts', 'ledger_views', 'purchases', 'purchase_items'],
+      accounts: ['accounts', 'vouchers', 'gstledger', 'gst_ledger', 'purchase_challans', 'purchase_challan_items', 'sellchallan', 'sell_challans', 'sell_challan_items', 'journal_entries', 'journal_lines', 'gst_accounts', 'ledger_views', 'purchases', 'purchase_items', 'account_period_locks'],
       settings: ['settings', 'branches', 'roles', 'permissions', 'templates', 'taxes', 'hsn_codes', 'audit_logs', 'rate_history', 'rate_list_memory', 'sequences', 'daily_tasks'],
       financial: ['payments', 'products'],
       system: ['meta', 'conflicts', 'offline_operations', 'syncQueue', 'system_logs', 'backup_history', 'sync_status', 'user_page_visibility'],
@@ -130,27 +121,18 @@ class WriteBehindCacheManager {
 
   async initialize() {
     try {
-      console.log('🚀 [CACHE-MANAGER] Initializing Write-Behind Cache Manager...');
-      console.log('🔍 [CACHE-MANAGER] Environment check:');
-      console.log('   - window.electron:', typeof window.electron);
-      console.log('   - window.electron.cache:', typeof window.electron?.cache);
-      console.log('   - window.electron.fs:', typeof window.electron?.fs);
-      console.log('   - window.malwaCRM:', typeof window.malwaCRM);
-      console.log('   - isElectron:', this.isElectron);
-      
-      if (!this.isElectron) {
-        console.warn('⚠️ [CACHE-MANAGER] Running in browser mode - limited functionality');
-        console.log('📝 [CACHE-MANAGER] File system features disabled, using IndexedDB only');
-        console.log('💡 [CACHE-MANAGER] To enable file system sync, run: npm run electron:dev');
-        // Still mark as initialized for browser mode
-        this.isInitialized = true;
-        this.browserMode = true;
-        // In browser mode, we still track changes but don't upload to file system
-        this.calculateNextUpload(); // Set next upload time even in browser mode
-        console.log('✅ [CACHE-MANAGER] Browser mode initialized (no file system sync)');
-        return { success: true, reason: 'browser-mode', limited: true };
+      if (this.isInitialized) {
+        return { success: true, skipped: true };
       }
 
+      if (!LEGACY_C_DRIVE_SYNC_ENABLED || !this.isElectron) {
+        this.isInitialized = true;
+        this.browserMode = true;
+        return { success: true, reason: 'c-drive-sync-disabled', limited: true };
+      }
+
+      console.log('🚀 [CACHE-MANAGER] Initializing Write-Behind Cache Manager...');
+      
       this.browserMode = false;
       
       // Step 1: Ensure cache directory exists
@@ -159,11 +141,8 @@ class WriteBehindCacheManager {
       } catch (error) {
         // If FS API fails, fall back to browser mode
         console.warn('⚠️ [CACHE-MANAGER] FS API failed, using browser mode:', error.message);
-        console.warn('💡 [CACHE-MANAGER] Restart Electron app to enable file system features');
         this.isInitialized = true;
         this.browserMode = true;
-        this.calculateNextUpload(); // Set next upload time even in fallback mode
-        console.log('✅ [CACHE-MANAGER] Browser mode initialized (FS fallback, no file system sync)');
         return { success: true, reason: 'browser-mode-fallback', limited: true };
       }
       
@@ -181,7 +160,6 @@ class WriteBehindCacheManager {
       
       this.isInitialized = true;
       console.log('✅ [CACHE-MANAGER] Cache manager initialized successfully');
-      console.log(`📅 Next upload scheduled at: ${this.nextUploadTime}`);
       
       return { success: true };
     } catch (error) {
@@ -194,12 +172,14 @@ class WriteBehindCacheManager {
   async ensureCacheDirectory() {
     const electronFS = getElectronFS();
     if (!electronFS.ensureDir) {
-      throw new Error('Electron fs.ensureDir API not available');
+      // Web CRM — no desktop cache folder needed
+      return;
     }
     
     const result = await electronFS.ensureDir(this.CACHE_PATH);
     if (!result.success) {
-      throw new Error(`Failed to create cache directory: ${result.error}`);
+      console.warn('[CACHE-MANAGER] ensureDir failed (continuing):', result.error);
+      return;
     }
     
     console.log('📁 [CACHE-MANAGER] Cache directory ready:', this.CACHE_PATH);
@@ -208,7 +188,7 @@ class WriteBehindCacheManager {
   async loadChangeJournal() {
     try {
       // Try new cache API first, fall back to fs API
-      const readFileFn = window.electron?.cache?.readFile || window.electron?.fs?.readFile;
+      const readFileFn = (window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.cache?.readFile) || (window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.readFile);
       
       if (!readFileFn) {
         console.log('📝 [CACHE-MANAGER] File system API not available, starting fresh');
@@ -303,12 +283,15 @@ class WriteBehindCacheManager {
    * Flush in-memory buffer to disk atomically
    */
   async flushBufferToDisk() {
+    if (!LEGACY_C_DRIVE_SYNC_ENABLED) {
+      return { success: true, skipped: true, flushed: 0 };
+    }
     if (this.changeBuffer.length === 0) {
       return { success: true, flushed: 0 };
     }
 
     try {
-      if (!window.electron?.fs?.writeFile) {
+      if (!(window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         console.warn('⚠️ [CACHE-MANAGER] File system API not available');
         return { success: false, reason: 'api-unavailable' };
       }
@@ -318,7 +301,7 @@ class WriteBehindCacheManager {
       // Read existing journal
       let existingJournal = { changes: [], totalChanges: 0, lastUploadTime: this.lastUploadTime };
       
-      if (window.electron?.fs?.readFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.readFile)) {
         const readResult = await getElectronFS().readFile(journalPath);
         if (readResult.success && readResult.data) {
           existingJournal = JSON.parse(readResult.data);
@@ -394,6 +377,9 @@ class WriteBehindCacheManager {
    * Perform bulk upload to backend
    */
   async performBulkUpload() {
+    if (!LEGACY_C_DRIVE_SYNC_ENABLED) {
+      return { success: true, skipped: true, uploaded: 0, failed: 0 };
+    }
     if (this.isUploading) {
       console.log('🔄 [CACHE-MANAGER] Upload already in progress, skipping...');
       return { success: false, error: 'Upload in progress', uploaded: 0 };
@@ -406,15 +392,15 @@ class WriteBehindCacheManager {
       console.log('🔍 [CACHE-MANAGER] Checking file system availability...');
       console.log('  - window.electron:', !!window.electron);
       console.log('  - window.electron.cache:', !!window.electron?.cache);
-      console.log('  - window.electron.cache.readFile:', !!window.electron?.cache?.readFile);
-      console.log('  - window.electron.cache.writeFile:', !!window.electron?.cache?.writeFile);
+      console.log('  - window.electron.cache.readFile:', !!(window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.cache?.readFile));
+      console.log('  - window.electron.cache.writeFile:', !!(window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.cache?.writeFile));
       console.log('  - window.electron.fs:', !!window.electron?.fs);
-      console.log('  - getElectronFS().readFile:', !!window.electron?.fs?.readFile);
-      console.log('  - getElectronFS().writeFile:', !!window.electron?.fs?.writeFile);
+      console.log('  - getElectronFS().readFile:', !!(window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.readFile));
+      console.log('  - getElectronFS().writeFile:', !!(window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile));
       
       // Try new cache API first, fall back to fs API
-      const readFileFn = window.electron?.cache?.readFile || window.electron?.fs?.readFile;
-      const writeFileFn = window.electron?.cache?.writeFile || window.electron?.fs?.writeFile;
+      const readFileFn = (window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.cache?.readFile) || (window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.readFile);
+      const writeFileFn = (window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.cache?.writeFile) || (window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile);
       
       if (!readFileFn || !writeFileFn) {
         console.warn('⚠️ [CACHE-MANAGER] File system API not available, cannot perform bulk upload');
@@ -529,10 +515,13 @@ class WriteBehindCacheManager {
    * Integrates with Backend Architecture (C:/malwa-crm/Data_base/)
    */
   async uploadStoreChanges(storeName, changes) {
+    if (!LEGACY_C_DRIVE_SYNC_ENABLED) {
+      return { success: true, skipped: true, reason: 'legacy-c-drive-sync-disabled' };
+    }
     try {
       console.log(`📤 [CACHE-MANAGER] Uploading ${changes.length} changes for ${storeName} to File System`);
       
-      if (!window.electron?.fs?.writeFile) {
+      if (!(window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         console.warn('⚠️ [CACHE-MANAGER] Electron File System API not available');
         return { success: false, reason: 'electron-api-unavailable' };
       }
@@ -1041,16 +1030,6 @@ if (typeof window !== 'undefined') {
     update: (store, id, data) => writeBehindCache.update(store, id, data),
     delete: (store, id) => writeBehindCache.delete(store, id),
   };
-  
-  console.log('🔧 [CACHE-MANAGER] Write-Behind Cache Manager loaded!');
-  console.log('📋 Available commands:');
-  console.log('  • window.cacheManager.status() - Get cache status');
-  console.log('  • window.cacheManager.stats() - Get statistics');
-  console.log('  • window.cacheManager.upload() - Trigger manual upload');
-  console.log('  • window.cacheManager.uploadNow() - Force immediate upload');
-  console.log('  • window.cacheManager.clear() - Clear cache');
-  console.log('  • window.cacheManager.flush() - Flush buffer to disk');
-  console.log('  • window.cacheManager.flushBuffer() - Flush buffer to disk');
 }
 
 export default writeBehindCache;

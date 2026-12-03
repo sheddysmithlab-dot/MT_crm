@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import useBackgroundRefresh from '@/hooks/useBackgroundRefresh';
 import useSupplierStore from '@/store/supplierStore';
 import Card from '@/components/ui/Card';
 import Button from '@/components/ui/Button';
@@ -9,6 +10,11 @@ import { PlusCircle, Download, FileText, Edit, Trash2, Search, ExternalLink, Rec
 import { dbOperations } from '@/lib/db';
 import { exportToCSV, exportToPDF, formatCurrency, formatDate } from '@/utils/exportHelpers';
 import { subscribeToEntity, broadcastDataChange } from '@/utils/dataSync';
+import { upsertLinkedVendorPayment } from '@/utils/vendorPaymentSync';
+import AccountPeriodLockButton, { usePartyPeriodLock } from '@/components/accounts/AccountPeriodLockButton';
+import { monthLabel } from '@/utils/accountPeriodLock';
+import DevJobUidChip from '@/components/DevJobUidChip';
+import { getJobUid } from '@/utils/jobUid';
 
 // VoucherForm component - same as in Voucher.jsx
 const VoucherForm = ({ voucher, onSave, onCancel, preselectedPayee }) => {
@@ -782,7 +788,7 @@ const DocumentDetailsModal = ({ documentId, documentType, onClose }) => {
     }
   };
 
-  if (loading) {
+  if (loading && !documentData) {
     return (
       <div className="flex items-center justify-center py-4">
         <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-brand-red"></div>
@@ -874,6 +880,14 @@ const SupplierLedgerTab = () => {
     endDate: '',
     categorySearch: '',
   });
+  const [lockMonth, setLockMonth] = useState(
+    `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`
+  );
+  const { locked: accountMonthLocked, isDateLocked } = usePartyPeriodLock(
+    'supplier',
+    selectedSupplierId,
+    lockMonth
+  );
 
   useEffect(() => {
     fetchSuppliers();
@@ -897,28 +911,12 @@ const SupplierLedgerTab = () => {
     }
   }, [selectedSupplierId, filters]);
 
-  // Auto-refresh when page becomes visible or focused
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (!document.hidden && selectedSupplierId) {
-        fetchLedgerEntries();
-      }
-    };
-
-    const handleFocus = () => {
-      if (selectedSupplierId) {
-        fetchLedgerEntries();
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', handleFocus);
-
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', handleFocus);
-    };
-  }, [selectedSupplierId, filters]);
+  // Silent, throttled background refresh when the tab regains focus
+  // Arrow wrapper: fetchLedgerEntries is a const declared further down (TDZ at render time)
+  useBackgroundRefresh(() => fetchLedgerEntries(), {
+    enabled: Boolean(selectedSupplierId),
+    deps: [selectedSupplierId, filters],
+  });
 
   // Listen for voucher changes from Accounts module
   useEffect(() => {
@@ -986,17 +984,6 @@ const SupplierLedgerTab = () => {
 
     return () => unsubscribe();
   }, [selectedSupplierId]);
-
-  // Add polling for real-time updates every 3 seconds
-  useEffect(() => {
-    if (!selectedSupplierId) return;
-
-    const pollInterval = setInterval(() => {
-      fetchLedgerEntries();
-    }, 3000); // Faster polling for real-time feel
-
-    return () => clearInterval(pollInterval);
-  }, [selectedSupplierId, filters]);
 
   const fetchLedgerEntries = async () => {
     setLoading(true);
@@ -1132,6 +1119,10 @@ const SupplierLedgerTab = () => {
 
   const handleAddEntry = async (entryData) => {
     try {
+      if (isDateLocked(entryData.entry_date || lockMonth)) {
+        toast.error(`This account is locked for ${monthLabel(entryData.entry_date || lockMonth)}. Unlock to add entries.`);
+        return;
+      }
       // Check if this is a purchase/challan entry with materials
       if (entryData.materials && entryData.materials.length > 0) {
         const entryId = `entry_${Date.now()}`;
@@ -1302,7 +1293,7 @@ const SupplierLedgerTab = () => {
       fetchLedgerEntries();
     } catch (error) {
       console.error('Error adding entry:', error);
-      toast.error('Failed to add entry');
+      toast.error(error?.message || 'Failed to add entry');
     }
   };
 
@@ -1322,7 +1313,7 @@ const SupplierLedgerTab = () => {
       fetchLedgerEntries();
     } catch (error) {
       console.error('Error updating entry:', error);
-      toast.error('Failed to update entry. Only manual entries can be edited.');
+      toast.error(error?.message || 'Failed to update entry. Only manual entries can be edited.');
     }
   };
 
@@ -1342,11 +1333,15 @@ const SupplierLedgerTab = () => {
       fetchLedgerEntries();
     } catch (error) {
       console.error('Error deleting entry:', error);
-      toast.error('Failed to delete entry. Only manual entries can be deleted.');
+      toast.error(error?.message || 'Failed to delete entry. Only manual entries can be deleted.');
     }
   };
 
   const openEditModal = (entry) => {
+    if (isDateLocked(entry.entry_date)) {
+      toast.error(`This account is locked for ${monthLabel(entry.entry_date)}. Unlock to edit.`);
+      return;
+    }
     if (entry.entry_type !== 'manual') {
       toast.error('Only manual entries can be edited');
       return;
@@ -1356,6 +1351,10 @@ const SupplierLedgerTab = () => {
   };
 
   const openDeleteModal = (entry) => {
+    if (isDateLocked(entry.entry_date)) {
+      toast.error(`This account is locked for ${monthLabel(entry.entry_date)}. Unlock to delete.`);
+      return;
+    }
     if (entry.entry_type !== 'manual') {
       toast.error('Only manual entries can be deleted');
       return;
@@ -1412,28 +1411,26 @@ const SupplierLedgerTab = () => {
         id: `v_${Date.now()}`,
       };
 
-      await dbOperations.insert('vouchers', voucherRecord);
+      if (voucherData.payee_type === 'vendor' && voucherData.payee_id) {
+        await upsertLinkedVendorPayment({
+          vendorId: voucherData.payee_id,
+          vendorName: voucherData.payee_name || '',
+          date: voucherData.voucher_date,
+          amount: voucherData.amount,
+          paymentMode: voucherData.payment_mode || 'cash',
+          particulars: voucherData.particulars || `Payment - ${voucherNo}`,
+          notes: voucherData.notes || '',
+          voucherNo,
+        });
+      } else {
+        await dbOperations.insert('vouchers', voucherRecord);
+      }
 
       // Create ledger entry for supplier
       if (voucherData.payee_type === 'supplier' && voucherData.payee_id) {
         await dbOperations.insert('supplier_ledger_entries', {
           id: `sle_${Date.now()}`,
           supplier_id: voucherData.payee_id,
-          entry_date: voucherData.voucher_date,
-          particulars: voucherData.particulars || `Payment - ${voucherNo}`,
-          category: 'Payment',
-          reference_no: voucherNo,
-          reference_type: 'voucher',
-          reference_id: voucherRecord.id,
-          debit_amount: parseFloat(voucherData.amount),
-          credit_amount: 0,
-          entry_type: 'payment',
-          created_at: new Date().toISOString(),
-        });
-      } else if (voucherData.payee_type === 'vendor' && voucherData.payee_id) {
-        await dbOperations.insert('vendor_ledger_entries', {
-          id: `vle_${Date.now()}`,
-          vendor_id: voucherData.payee_id,
           entry_date: voucherData.voucher_date,
           particulars: voucherData.particulars || `Payment - ${voucherNo}`,
           category: 'Payment',
@@ -1475,7 +1472,7 @@ const SupplierLedgerTab = () => {
       fetchLedgerEntries();
     } catch (error) {
       console.error('Error saving voucher:', error);
-      toast.error('Failed to save voucher');
+      toast.error(error?.message || 'Failed to save voucher');
     }
   };
 
@@ -1737,7 +1734,7 @@ const SupplierLedgerTab = () => {
                 }
                 setIsModalOpen(true);
               }}
-              disabled={!selectedSupplierId}
+              disabled={!selectedSupplierId || accountMonthLocked}
             >
               <PlusCircle className="h-4 w-4 mr-2" />
               Add Purchase Entry
@@ -1751,7 +1748,7 @@ const SupplierLedgerTab = () => {
                 }
                 setIsVoucherModalOpen(true);
               }}
-              disabled={!selectedSupplierId}
+              disabled={!selectedSupplierId || accountMonthLocked}
               variant="outline"
             >
               <Receipt className="h-4 w-4 mr-2" />
@@ -1767,7 +1764,20 @@ const SupplierLedgerTab = () => {
               <FileText className="h-4 w-4 mr-2" />
               Save PDF
             </Button>
-
+            <input
+              type="month"
+              value={lockMonth}
+              onChange={(e) => setLockMonth(e.target.value)}
+              className="ml-auto p-2 text-sm border border-gray-300 rounded-lg bg-white dark:bg-dark-card dark:border-gray-600 dark:text-dark-text"
+              title="Month to lock / unlock"
+            />
+            <AccountPeriodLockButton
+              className=""
+              partyType="supplier"
+              partyId={selectedSupplierId}
+              partyName={selectedSupplier?.name || ''}
+              period={lockMonth}
+            />
 
           </div>
 
@@ -1834,7 +1844,7 @@ const SupplierLedgerTab = () => {
             </>
           )}
 
-          {loading ? (
+          {loading && !ledgerEntries.length ? (
             <div className="flex items-center justify-center py-4">
               <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-brand-red"></div>
               <span className="ml-3 text-gray-600 dark:text-dark-text-secondary">Loading entries...</span>
@@ -1890,17 +1900,20 @@ const SupplierLedgerTab = () => {
                             </span>
                           </td>
                           <td className="py-1 px-2">
-                            {entry.reference_no ? (
-                              <button
-                                onClick={() => openDocumentModal(entry)}
-                                className="flex items-center text-blue-600 dark:text-blue-400 hover:underline font-medium"
-                              >
-                                {entry.reference_no}
-                                <ExternalLink className="h-3 w-3 ml-1" />
-                              </button>
-                            ) : (
-                              <span className="text-gray-400">—</span>
-                            )}
+                            <div className="flex flex-col gap-0.5">
+                              {entry.reference_no ? (
+                                <button
+                                  onClick={() => openDocumentModal(entry)}
+                                  className="flex items-center text-blue-600 dark:text-blue-400 hover:underline font-medium"
+                                >
+                                  {entry.reference_no}
+                                  <ExternalLink className="h-3 w-3 ml-1" />
+                                </button>
+                              ) : (
+                                <span className="text-gray-400">—</span>
+                              )}
+                              <DevJobUidChip jobUid={getJobUid(entry)} recordId={entry.reference_id} label="ref" />
+                            </div>
                           </td>
                           <td className="py-1 px-2 text-gray-900 dark:text-dark-text">{entry.particulars || '—'}</td>
                           <td className="py-1 px-2 text-right text-red-600 dark:text-red-400 font-semibold">
@@ -1940,6 +1953,7 @@ const SupplierLedgerTab = () => {
                                   <Button
                                     variant="ghost"
                                     className="p-2 h-auto"
+                                    disabled={isDateLocked(entry.entry_date)}
                                     onClick={() => openEditModal(entry)}
                                   >
                                     <Edit className="h-4 w-4 text-blue-600 dark:text-blue-400" />
@@ -1947,6 +1961,7 @@ const SupplierLedgerTab = () => {
                                   <Button
                                     variant="ghost"
                                     className="p-2 h-auto"
+                                    disabled={isDateLocked(entry.entry_date)}
                                     onClick={() => openDeleteModal(entry)}
                                   >
                                     <Trash2 className="h-4 w-4 text-red-500 dark:text-red-400" />

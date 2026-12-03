@@ -1,0 +1,68 @@
+{
+  "manifest_version": 3,
+  "name": "Malwa WA Smart",
+  "short_name": "Malwa WA",
+  "version": "2.0.5",
+  "description": "LOCKED to Malwa CRM community groups only (Jobs, Accounts, Customer…). Personal chats are never captured. Also sends estimates/PDFs from CRM.",
+  "permissions": ["storage", "alarms", "notifications", "scripting", "tabs"],
+  "host_permissions": [
+    "https://web.whatsapp.com/*",
+    "https://api.whatsapp.com/*",
+    "https://crm.malwatrolley.com/*",
+    "http://localhost:5173/*",
+    "http://127.0.0.1:5173/*"
+  ],
+  "background": {
+    "service_worker": "background/sw.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://web.whatsapp.com/*"],
+      "js": ["content/send-router.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://web.whatsapp.com/*"],
+      "js": [
+        "lib/settings.js",
+        "lib/phone.js",
+        "lib/community.js",
+        "content/capture.js"
+      ],
+      "css": ["content/hud.css"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://web.whatsapp.com/*"],
+      "js": ["content/pdf-sender.js", "content/text-sender.js", "content/batch-sender.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://api.whatsapp.com/send*"],
+      "js": ["content/api-redirect.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://crm.malwatrolley.com/*",
+        "http://localhost:5173/*",
+        "http://127.0.0.1:5173/*"
+      ],
+      "js": ["content/crm-bridge.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Malwa WA Smart",
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "options_page": "options/options.html",
+  "icons": {
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

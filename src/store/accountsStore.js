@@ -14,8 +14,6 @@ import {
   createChallan,
   validateJournalBalance
 } from '@/utils/accountModuleHelpers';
-import { apiListOrLocal } from '@/utils/apiEntityStore';
-
 const useAccountsStore = create(
   persist(
     (set, get) => ({
@@ -29,7 +27,7 @@ const useAccountsStore = create(
 
       // Load accounts from database
       loadAccounts: async () => {
-        set({ loading: true, error: null });
+        set((s) => ({ loading: !Object.keys(s.accounts || {}).length, error: null }));
         try {
           const accountsArray = await dbOperations.getAll('accounts');
           const accountsMap = {};
@@ -206,9 +204,9 @@ const useAccountsStore = create(
 
       // Load purchases
       loadPurchases: async () => {
-        set({ loading: true, error: null });
+        set((s) => ({ loading: !Object.keys(s.purchases || {}).length, error: null }));
         try {
-          const purchasesArray = await apiListOrLocal('purchases', () => dbOperations.getAll('purchases'));
+          const purchasesArray = await dbOperations.getAll('purchases');
           const purchasesMap = {};
           (purchasesArray || []).forEach(purchase => {
             purchasesMap[purchase.id] = purchase;
@@ -222,7 +220,7 @@ const useAccountsStore = create(
 
       // Load invoices
       loadInvoices: async () => {
-        set({ loading: true, error: null });
+        set((s) => ({ loading: !Object.keys(s.invoices || {}).length, error: null }));
         try {
           const invoicesArray = await dbOperations.getAll('invoices');
           const invoicesMap = {};
@@ -238,7 +236,7 @@ const useAccountsStore = create(
 
       // Load payments
       loadPayments: async () => {
-        set({ loading: true, error: null });
+        set((s) => ({ loading: !Object.keys(s.payments || {}).length, error: null }));
         try {
           const paymentsArray = await dbOperations.getAll('payments');
           const paymentsMap = {};
@@ -252,45 +250,42 @@ const useAccountsStore = create(
         }
       },
 
-      // Export accounts data via Electron
+      // Export accounts data via Electron (optional — web skips)
       exportAccountsData: async (stores, period) => {
         try {
-          if (window.electron) {
-            const result = await window.electron.invoke('accounts.export', { stores, period });
-            return result;
+          if (window.electron?.invoke) {
+            return await window.electron.invoke('accounts.export', { stores, period });
           }
-          throw new Error('Electron IPC not available');
+          return { success: false, error: 'Desktop export only' };
         } catch (error) {
           console.error('Failed to export accounts data:', error);
-          throw error;
+          return { success: false, error: error.message };
         }
       },
 
-      // Import accounts data via Electron
+      // Import accounts data via Electron (optional — web skips)
       importAccountsData: async (sourcePath) => {
         try {
-          if (window.electron) {
-            const result = await window.electron.invoke('accounts.import', { sourcePath });
-            return result;
+          if (window.electron?.invoke) {
+            return await window.electron.invoke('accounts.import', { sourcePath });
           }
-          throw new Error('Electron IPC not available');
+          return { success: false, error: 'Desktop import only' };
         } catch (error) {
           console.error('Failed to import accounts data:', error);
-          throw error;
+          return { success: false, error: error.message };
         }
       },
 
-      // Export GST report
+      // Export GST report (optional — web skips)
       exportGSTReport: async (period, data) => {
         try {
-          if (window.electron) {
-            const result = await window.electron.invoke('accounts.exportGST', { period, data });
-            return result;
+          if (window.electron?.invoke) {
+            return await window.electron.invoke('accounts.exportGST', { period, data });
           }
-          throw new Error('Electron IPC not available');
+          return { success: false, error: 'Desktop export only' };
         } catch (error) {
           console.error('Failed to export GST report:', error);
-          throw error;
+          return { success: false, error: error.message };
         }
       }
     }),

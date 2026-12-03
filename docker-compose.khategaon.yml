@@ -1,0 +1,47 @@
+# Khategaon CRM — isolated API only.
+# Does not start MySQL/Redis and does not join mt-crm networks or volumes.
+# Live workshop CRM stays on :8015 (mt_crm_api). This project uses :8016 only.
+
+name: khategaon-crm
+
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: khategaon-crm-api:20260908
+    container_name: khategaon_crm_api
+    restart: unless-stopped
+    env_file:
+      - .env.khategaon
+    ports:
+      - "8016:8000"
+    environment:
+      APP_NAME: Khategaon CRM API
+      APP_ENV: production
+      DEBUG: "false"
+      API_PREFIX: /api
+      BUILD_ID: khategaon-20260908
+      FORCE_DOCKER_MYSQL: "0"
+      REDIS_ENABLED: "false"
+      JWT_ALGORITHM: HS256
+      JWT_EXPIRE_MINUTES: "10080"
+    networks:
+      - khategaon_crm_net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/live', timeout=5)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 120s
+
+networks:
+  khategaon_crm_net:
+    name: khategaon_crm_net
+    driver: bridge

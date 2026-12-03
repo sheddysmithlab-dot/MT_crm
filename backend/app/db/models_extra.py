@@ -169,6 +169,7 @@ class Purchase(Base, TimestampMixin):
     tax_amount: Mapped[float] = mapped_column(Numeric(15, 2), default=0)
     total_amount: Mapped[float] = mapped_column(Numeric(15, 2), default=0)
     paid_amount: Mapped[float] = mapped_column(Numeric(15, 2), default=0)
+    balance_amount: Mapped[float] = mapped_column(Numeric(15, 2), default=0)
     materials: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     data_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)

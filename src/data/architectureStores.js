@@ -15,6 +15,7 @@ export const MODULE_STORES = {
   jobs: [
     'jobs', 'inspections', 'estimates', 'estimate_items', 'jobsheets',
     'jobsheet_items', 'challan', 'challans', 'challan_items', 'stock_transactions',
+    'work_orders', 'work_order_items', 'material_plans',
   ],
   vendors: [
     'vendors', 'vendor_ledger_entries', 'vendor_services', 'service_orders',
@@ -27,12 +28,12 @@ export const MODULE_STORES = {
     'accounts', 'vouchers', 'gstledger', 'gst_ledger', 'purchase_challans',
     'purchase_challan_items', 'sellchallan', 'sell_challans', 'sell_challan_items',
     'journal_entries', 'journal_lines', 'gst_accounts', 'ledger_views',
-    'purchases', 'purchase_items',
+    'purchases', 'purchase_items', 'account_period_locks',
   ],
   settings: [
     'settings', 'branches', 'roles', 'permissions', 'templates', 'taxes',
     'hsn_codes', 'audit_logs', 'rate_history', 'rate_list_memory',
-    'sequences', 'daily_tasks',
+    'sequences', 'daily_tasks', 'approval_requests', 'bug_reports',
   ],
   financial: ['payments', 'products'],
 };

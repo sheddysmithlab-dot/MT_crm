@@ -24,7 +24,10 @@
  *   { id: '<table>_push' | '<table>_pull', store_name, last_sync, status, last_error? }
  */
 
+import { LEGACY_C_DRIVE_SYNC_ENABLED } from '@/utils/disableLegacyCDriveSync';
 import { db, withRemoteWrite } from '@/db/dexie.js';
+import { syncPush, syncPull } from '@/api/sync';
+import { getAccessToken, isApiModeEnabled } from '@/api/client';
 
 // ── constants ─────────────────────────────────────────────────────────────────
 
@@ -69,7 +72,135 @@ const IS_ELECTRON =
   !!window.electron?.isElectron &&
   typeof window.electron?.pushSyncRecords === 'function';
 
+const LEDGER_AMOUNT_STORES = new Set([
+  'vendor_ledger_entries',
+  'labour_ledger_entries',
+  'supplier_ledger_entries',
+  'customer_ledger_entries',
+]);
+
 const MAX_PULL_LOOPS = 50;  // safety cap: 50 × 2000 = 100k rows per table per run
+
+function canUseHttpSync() {
+  return isApiModeEnabled() && !!getAccessToken();
+}
+
+function canRemoteSync() {
+  return IS_ELECTRON || canUseHttpSync();
+}
+
+/** Ensure debit/credit pairs both carry the real amount before upsert.
+ *  Never invent 0 when both sides are missing — that wiped SQL credits on one-time push.
+ */
+function normalizeLedgerPayload(storeName, data) {
+  if (!data || typeof data !== 'object' || !LEDGER_AMOUNT_STORES.has(storeName)) {
+    return data;
+  }
+  const out = { ...data };
+  const hasDebit =
+    (out.debit_amount != null && out.debit_amount !== '') ||
+    (out.debit != null && out.debit !== '');
+  const hasCredit =
+    (out.credit_amount != null && out.credit_amount !== '') ||
+    (out.credit != null && out.credit !== '');
+
+  if (hasDebit) {
+    const debitN = parseFloat(out.debit_amount ?? out.debit);
+    const debit = Number.isFinite(debitN) ? debitN : 0;
+    out.debit_amount = debit;
+    out.debit = debit;
+  }
+  if (hasCredit) {
+    const creditN = parseFloat(out.credit_amount ?? out.credit);
+    const credit = Number.isFinite(creditN) ? creditN : 0;
+    out.credit_amount = credit;
+    out.credit = credit;
+  }
+  // If only one side was present as 0 and the other missing, keep explicit 0 mirrored
+  if (hasDebit && !hasCredit && (out.debit_amount === 0 || out.debit === 0)) {
+    out.credit_amount = out.credit_amount ?? 0;
+    out.credit = out.credit ?? 0;
+  }
+  if (hasCredit && !hasDebit && (out.credit_amount === 0 || out.credit === 0)) {
+    out.debit_amount = out.debit_amount ?? 0;
+    out.debit = out.debit ?? 0;
+  }
+  if (!out.entry_date && out.date) out.entry_date = out.date;
+  return out;
+}
+
+/**
+ * Push via Electron direct MySQL (if Backend Settings configured),
+ * else FastAPI /sync/push (same Hostinger DB as Web CRM).
+ */
+async function pushRecords(storeName, ipcEntries) {
+  const entries = (ipcEntries || []).map((e) => ({
+    ...e,
+    data: normalizeLedgerPayload(storeName, e.data || {}),
+    operation: e.operation === 'create' || e.operation === 'update' ? 'upsert' : (e.operation || 'upsert'),
+  }));
+
+  // Prefer Electron IPC when MySQL host is configured
+  if (IS_ELECTRON) {
+    try {
+      const cfg = await window.backendSettings?.getConfig?.().catch(() => null);
+      if (cfg?.success && cfg?.config?.host) {
+        // Electron handler expects create/update/delete — map upsert → update
+        const electronEntries = entries.map((e) => ({
+          ...e,
+          operation: e.operation === 'upsert' ? 'update' : e.operation,
+        }));
+        return await window.electron.pushSyncRecords(storeName, electronEntries);
+      }
+    } catch (err) {
+      console.warn('[Sync] Electron MySQL push failed, trying HTTP', err?.message || err);
+    }
+  }
+
+  if (!canUseHttpSync()) {
+    return {
+      success: false,
+      error: 'Login required (API) or configure Backend Settings MySQL in Electron',
+      results: entries.map((e) => ({
+        queue_id: e.queue_id,
+        success: false,
+        error: 'No sync transport',
+      })),
+    };
+  }
+
+  try {
+    const response = await syncPush(
+      entries.map((e) => ({
+        queue_id: e.queue_id || `push_${e.record_id}`,
+        table: storeName,
+        record_id: e.record_id,
+        operation: e.operation === 'delete' ? 'delete' : 'upsert',
+        data: e.data,
+        updated_at: e.data?.updated_at || new Date().toISOString(),
+      }))
+    );
+    return {
+      success: !!response?.success || (response?.results || []).some((r) => r.success),
+      results: (response?.results || []).map((r) => ({
+        queue_id: r.queue_id,
+        success: !!r.success,
+        error: r.error || null,
+      })),
+      error: response?.error || null,
+    };
+  } catch (err) {
+    return {
+      success: false,
+      error: err?.message || String(err),
+      results: entries.map((e) => ({
+        queue_id: e.queue_id,
+        success: false,
+        error: err?.message || String(err),
+      })),
+    };
+  }
+}
 
 // ── sync-state helpers ────────────────────────────────────────────────────────
 
@@ -141,7 +272,7 @@ async function flushSyncQueue(storeName) {
 
   let result;
   try {
-    result = await window.electron.pushSyncRecords(storeName, ipcEntries);
+    result = await pushRecords(storeName, ipcEntries);
   } catch (err) {
     // IPC-level failure — log error on all attempted entries so user sees it
     await db.syncQueue.where('id').anyOf(winners.map(e => e.id)).modify({
@@ -195,6 +326,12 @@ async function flushSyncQueue(storeName) {
 // lastPushAt to a value that EXISTS in the data — not NOW. Avoids the race
 // where records created during the push window get skipped next run.
 
+function isSoftDeletedRecord(r) {
+  if (!r) return false;
+  if (r.deleted_at) return true;
+  return String(r.status || '').toLowerCase() === 'deleted';
+}
+
 async function incrementalPush(storeName) {
   const lastPushAt = await getLastSync(storeName, 'push');
   const since      = lastPushAt ? new Date(lastPushAt) : new Date(0);
@@ -215,17 +352,20 @@ async function incrementalPush(storeName) {
     return (!max || r.updated_at > max) ? r.updated_at : max;
   }, null);
 
-  // Build IPC entries (no queue_id — these come from direct scan)
-  const ipcEntries = records.map(r => ({
-    queue_id:  null,
-    record_id: r.id,
-    operation: 'update',  // treat all as upserts
-    data:      r,
-  }));
+  // Soft-deleted local rows must be pushed as delete — never as upsert.
+  // Upserting them used to clear MySQL deleted_at and bring rows back.
+  const ipcEntries = records
+    .filter(r => r && r.id != null)
+    .map(r => ({
+      queue_id:  null,
+      record_id: r.id,
+      operation: isSoftDeletedRecord(r) ? 'delete' : 'update',
+      data:      isSoftDeletedRecord(r) ? { id: r.id } : r,
+    }));
 
   let result;
   try {
-    result = await window.electron.pushSyncRecords(storeName, ipcEntries);
+    result = await pushRecords(storeName, ipcEntries);
   } catch (err) {
     return { synced: 0, failed: records.length, error: err.message, maxUpdatedAt: null };
   }
@@ -299,7 +439,32 @@ async function pullTable(storeName) {
   for (let loop = 0; loop < MAX_PULL_LOOPS; loop++) {
     let pullResult;
     try {
-      pullResult = await window.electron.pullSyncRecords(storeName, lastPullAt);
+      if (IS_ELECTRON) {
+        const cfg = await window.backendSettings?.getConfig?.().catch(() => null);
+        if (cfg?.success && cfg?.config?.host) {
+          pullResult = await window.electron.pullSyncRecords(storeName, lastPullAt);
+        } else if (canUseHttpSync()) {
+          const http = await syncPull(storeName, lastPullAt, 500);
+          pullResult = {
+            success: true,
+            records: http?.records || [],
+            deletedIds: http?.deleted_ids || http?.deletedIds || [],
+            pulledAt: http?.pulled_at || new Date().toISOString(),
+          };
+        } else {
+          pullResult = { success: false, error: 'No MySQL backend / API login' };
+        }
+      } else if (canUseHttpSync()) {
+        const http = await syncPull(storeName, lastPullAt, 500);
+        pullResult = {
+          success: true,
+          records: http?.records || [],
+          deletedIds: http?.deleted_ids || http?.deletedIds || [],
+          pulledAt: http?.pulled_at || new Date().toISOString(),
+        };
+      } else {
+        pullResult = { success: false, error: 'API login required' };
+      }
     } catch (err) {
       lastBatchError = err.message;
       break;
@@ -339,15 +504,16 @@ async function pullTable(storeName) {
         }
       }
 
-      // Handle soft-deleted records from MySQL
+      // Handle soft-deleted records from MySQL.
+      // Do NOT bump updated_at to "now" — that made the next incrementalPush
+      // treat the row as a fresh local edit and push it back as an upsert.
       for (const id of deletedIds) {
         try {
           const local = await db.table(storeName).get(id);
           if (local) {
             await db.table(storeName).update(id, {
               status:     'deleted',
-              deleted_at: new Date().toISOString(),
-              updated_at: new Date().toISOString(),
+              deleted_at: local.deleted_at || new Date().toISOString(),
             });
             totalDeleted++;
           }
@@ -396,7 +562,7 @@ async function pullTable(storeName) {
  * Never throws. Returns a result object.
  */
 export async function syncTable(storeName) {
-  if (!IS_ELECTRON) return { skipped: true, reason: 'not-electron' };
+  if (!canRemoteSync()) return { skipped: true, reason: 'no-sync-transport' };
 
   try {
     const queueResult       = await flushSyncQueue(storeName);
@@ -453,7 +619,7 @@ async function retryFailedEntries() {
  * Returns aggregate results per table.
  */
 export async function syncAllNow() {
-  if (!IS_ELECTRON) return { skipped: true, reason: 'not-electron' };
+  if (!canRemoteSync()) return { skipped: true, reason: 'no-sync-transport' };
 
   // Auto-retry any previously failed entries — gives them another chance
   // now that schema/connection might have been fixed
@@ -521,7 +687,7 @@ export async function syncTableNow(storeName) {
 const PUSH_BATCH_SIZE = 500;
 
 export async function pushAllLocalData(onProgress) {
-  if (!IS_ELECTRON) return { skipped: true, reason: 'not-electron' };
+  if (!canRemoteSync()) return { skipped: true, reason: 'no-sync-transport' };
 
   // Make sure every MySQL table + column exists before we start uploading —
   // otherwise legacy/missing tables would fail every row with "Unknown column".
@@ -563,8 +729,10 @@ export async function pushAllLocalData(onProgress) {
 
     for (let start = 0; start < records.length; start += PUSH_BATCH_SIZE) {
       const batch = records.slice(start, start + PUSH_BATCH_SIZE);
+      // Skip soft-deleted rows on full push — they must not resurrect via upsert.
+      // Explicit deletes already went through the syncQueue / API delete path.
       const ipcEntries = batch
-        .filter(r => r && r.id != null)
+        .filter(r => r && r.id != null && !isSoftDeletedRecord(r))
         .map(r => ({
           queue_id:  null,
           record_id: r.id,
@@ -576,7 +744,7 @@ export async function pushAllLocalData(onProgress) {
 
       let result;
       try {
-        result = await window.electron.pushSyncRecords(storeName, ipcEntries);
+        result = await pushRecords(storeName, ipcEntries);
       } catch (err) {
         failed += ipcEntries.length;
         if (!firstError) firstError = `${storeName}: ${err.message}`;
@@ -610,6 +778,30 @@ export async function pushAllLocalData(onProgress) {
 }
 
 /**
+ * ONE-TIME: push C:/malwa-crm/Data_base JSON files straight into MySQL.
+ * Use when IndexedDB is empty/stale but the file mirror still has data.
+ * Electron only — widens id columns then upserts vendor/labour/customer ledgers.
+ */
+export async function importMalwaCrmPathToMysql(stores) {
+  if (!LEGACY_C_DRIVE_SYNC_ENABLED) {
+    return { skipped: true, reason: 'legacy-c-drive-sync-disabled' };
+  }
+  if (typeof window.electron?.importDatabasePathToMysql !== 'function') {
+    return { skipped: true, reason: 'not-electron' };
+  }
+  if (typeof window.electron?.ensureSyncSchema === 'function') {
+    try {
+      await window.electron.ensureSyncSchema();
+    } catch {
+      /* per-table ensure still runs inside import */
+    }
+  }
+  return window.electron.importDatabasePathToMysql(
+    stores?.length ? { stores } : {}
+  );
+}
+
+/**
  * ONE-TIME FULL PULL (MySQL → Dexie), unconditional.
  *
  * Mirror of pushAllLocalData but for the download direction. Resets the pull
@@ -626,7 +818,7 @@ export async function pushAllLocalData(onProgress) {
  * @param {(progress:{table:string, index:number, total:number, pulled:number}) => void} [onProgress]
  */
 export async function pullAllFromMySQL(onProgress) {
-  if (!IS_ELECTRON) return { skipped: true, reason: 'not-electron' };
+  if (!canRemoteSync()) return { skipped: true, reason: 'no-sync-transport' };
 
   // Make sure every MySQL table + column exists before pulling.
   if (typeof window.electron?.ensureSyncSchema === 'function') {
@@ -675,7 +867,7 @@ export async function pullAllFromMySQL(onProgress) {
  * with newer updated_at than remote will WIN and overwrite the remote copy.
  */
 export async function forceFullResync() {
-  if (!IS_ELECTRON) return { skipped: true, reason: 'not-electron' };
+  if (!canRemoteSync()) return { skipped: true, reason: 'no-sync-transport' };
 
   // Clear cursors for every supported table
   for (const table of SUPPORTED_TABLES) {

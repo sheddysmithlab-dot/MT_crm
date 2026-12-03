@@ -1,0 +1,59 @@
+# Hostinger Apache / LiteSpeed — PHP /api bridge + SPA fallback + asset cache
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteBase /
+
+  # /api/* → PHP bridge → Docker VPS :8015 (never serve SPA HTML for API)
+  RewriteRule ^api/?$ api-bridge.php?__path= [QSA,L]
+  RewriteRule ^api/(.*)$ api-bridge.php?__path=$1 [QSA,L]
+
+  # Never rewrite real static files to index.html
+  RewriteRule \.(?:js|mjs|css|map|wasm|json|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot|txt|php)$ - [L]
+
+  RewriteRule ^index\.html$ - [L]
+  RewriteCond %{REQUEST_FILENAME} !-f
+  RewriteCond %{REQUEST_FILENAME} !-d
+  RewriteRule . /index.html [L]
+</IfModule>
+
+<IfModule mod_mime.c>
+  AddType application/javascript .js .mjs
+  AddType text/css .css
+  AddType image/webp .webp
+  AddType font/woff2 .woff2
+</IfModule>
+
+# Hashed Vite assets — cache aggressively (filename changes on rebuild)
+<IfModule mod_headers.c>
+  <IfModule mod_setenvif.c>
+    SetEnvIf Request_URI "^/assets/" MT_ASSET=1
+  </IfModule>
+  Header set Cache-Control "public, max-age=31536000, immutable" env=MT_ASSET
+
+  # HTML shell must always revalidate so new builds are picked up
+  <FilesMatch "^(index\.html)$">
+    Header set Cache-Control "no-cache, no-store, must-revalidate"
+    Header set Pragma "no-cache"
+    Header set Expires "0"
+  </FilesMatch>
+</IfModule>
+
+<IfModule mod_expires.c>
+  ExpiresActive On
+  ExpiresByType application/javascript "access plus 1 year"
+  ExpiresByType text/css "access plus 1 year"
+  ExpiresByType image/png "access plus 1 year"
+  ExpiresByType image/jpeg "access plus 1 year"
+  ExpiresByType image/webp "access plus 1 year"
+  ExpiresByType image/svg+xml "access plus 1 year"
+  ExpiresByType font/woff2 "access plus 1 year"
+  ExpiresByType text/html "access plus 0 seconds"
+</IfModule>
+
+<IfModule mod_deflate.c>
+  AddOutputFilterByType DEFLATE text/html text/plain text/css application/javascript application/json image/svg+xml
+</IfModule>
+
+<IfModule mod_authz_core.c>
+  Require all granted
+</IfModule>

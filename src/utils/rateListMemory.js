@@ -77,7 +77,7 @@ export const saveRateListMemory = async (items, source = 'sale') => {
     }
     
     // Save to backend file
-    if (window.electron?.fs?.writeFile) {
+    if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
       try {
         const allRates = await dbOperations.getAll('rate_list_memory');
         await window.electron.fs.writeFile(

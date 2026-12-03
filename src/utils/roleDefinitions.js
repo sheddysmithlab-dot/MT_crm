@@ -3,6 +3,29 @@
  * Defines all roles, their permissions, and page access rules
  */
 
+const OM_ALL_SUBPAGES = {
+  overall: true,
+  waitingApproval: true,
+  holdForMaterial: true,
+  workInProgress: true,
+  completed: true,
+  parkingStatus: true,
+  incentiveReport: true,
+};
+
+const OM_FULL = { enabled: true, subPages: { ...OM_ALL_SUBPAGES } };
+const OM_NONE = { enabled: false, subPages: {} };
+
+const APPROVALS_ADMIN = {
+  enabled: true,
+  subPages: { inbox: true, request: true, sent: true, history: true },
+};
+const APPROVALS_REQUESTER = {
+  enabled: true,
+  subPages: { inbox: false, request: true, sent: true, history: true },
+};
+const APPROVALS_NONE = { enabled: false, subPages: {} };
+
 // Role definitions with complete page access mappings
 export const ROLE_DEFINITIONS = {
   'Super Admin': {
@@ -23,13 +46,15 @@ export const ROLE_DEFINITIONS = {
           invoiceStep: true
         }
       },
-      om: true,
+      om: OM_FULL,
       customer: {
         enabled: true,
         subPages: {
+          addCustomer: true,
           customerDetailsTab: true,
           customerLedgerTab: true,
-          leadsTab: true
+          leadsTab: true,
+          overallCreditLedgerTab: true
         }
       },
       vendors: {
@@ -76,6 +101,7 @@ export const ROLE_DEFINITIONS = {
       },
       summary: { enabled: true, subPages: {} },
       dailyTasks: true,
+      approvals: APPROVALS_ADMIN,
       settings: {
         enabled: true,
         subPages: {
@@ -84,10 +110,20 @@ export const ROLE_DEFINITIONS = {
           companyMaster: true,
           rateListMemory: true,
           userManagement: true,
+          branchManagement: true,
           security: true,
+          etimeoffice: true,
+          whatsappExtension: true,
+          auditLogs: true,
+          bugReports: true,
           about: true
         }
-      }
+      },
+      dataLock: {
+        enabled: true,
+        subPages: { lockUnlock: true },
+        capability: true,
+      },
     }
   },
 
@@ -110,13 +146,15 @@ export const ROLE_DEFINITIONS = {
           invoiceStep: true
         }
       },
-      om: false,
+      om: OM_NONE,
       customer: {
         enabled: true,
         subPages: {
+          addCustomer: true,
           customerDetailsTab: true,
           customerLedgerTab: true,
-          leadsTab: false
+          leadsTab: false,
+          overallCreditLedgerTab: true
         }
       },
       vendors: { enabled: false, subPages: {} }, // Not in spec
@@ -150,6 +188,7 @@ export const ROLE_DEFINITIONS = {
       },
       summary: { enabled: false, subPages: {} }, // Not in spec
       dailyTasks: false, // Not in spec
+      approvals: APPROVALS_REQUESTER,
       settings: { 
         enabled: true, 
         subPages: { 
@@ -161,7 +200,12 @@ export const ROLE_DEFINITIONS = {
           security: true, 
           about: true 
         } 
-      }
+      },
+      dataLock: {
+        enabled: true,
+        subPages: { lockUnlock: true },
+        capability: true,
+      },
     }
   },
 
@@ -182,13 +226,15 @@ export const ROLE_DEFINITIONS = {
           invoiceStep: true
         }
       },
-      om: true,
+      om: OM_FULL,
       customer: {
         enabled: true,
         subPages: {
+          addCustomer: true,
           customerDetailsTab: true,
           customerLedgerTab: true,
-          leadsTab: true
+          leadsTab: true,
+          overallCreditLedgerTab: true
         }
       },
       vendors: {
@@ -235,6 +281,7 @@ export const ROLE_DEFINITIONS = {
       },
       summary: { enabled: true, subPages: {} },
       dailyTasks: true,
+      approvals: APPROVALS_ADMIN,
       settings: {
         enabled: true,
         subPages: {
@@ -267,13 +314,15 @@ export const ROLE_DEFINITIONS = {
           invoiceStep: true
         }
       },
-      om: false,
+      om: OM_NONE,
       customer: {
         enabled: true,
         subPages: {
+          addCustomer: true,
           customerDetailsTab: true,
           customerLedgerTab: true,
-          leadsTab: true
+          leadsTab: true,
+          overallCreditLedgerTab: true
         }
       },
       vendors: {
@@ -320,6 +369,7 @@ export const ROLE_DEFINITIONS = {
       },
       summary: { enabled: true, subPages: {} },
       dailyTasks: true,
+      approvals: APPROVALS_REQUESTER,
       settings: {
         enabled: true,
         subPages: {
@@ -343,13 +393,15 @@ export const ROLE_DEFINITIONS = {
     pageAccess: {
       dashboard: false, // Not in spec
       jobs: { enabled: false, subPages: {} }, // Not in spec
-      om: false,
+      om: OM_NONE,
       customer: {
         enabled: true,
         subPages: {
+          addCustomer: true,
           customerDetailsTab: true,
-          customerLedgerTab: false, 
-          leadsTab: false 
+          customerLedgerTab: false,
+          leadsTab: false,
+          overallCreditLedgerTab: false
         } 
       },
       vendors: { enabled: false, subPages: {} },
@@ -383,6 +435,7 @@ export const ROLE_DEFINITIONS = {
       },
       summary: { enabled: false, subPages: {} },
       dailyTasks: true,
+      approvals: APPROVALS_REQUESTER,
       settings: { 
         enabled: true, 
         subPages: { 
@@ -412,6 +465,22 @@ export const getRoleConfig = (roleName) => {
 export const isGodMode = (roleName) => {
   const role = ROLE_DEFINITIONS[roleName];
   return role?.godMode === true;
+};
+
+/**
+ * Master Admin = Super Admin (god mode) — Approvals mailbox is exclusive to this role.
+ */
+export const isMasterAdminUser = (user, profile = null) => {
+  const role = profile?.role || user?.role || '';
+  if (isGodMode(role) || role === 'Super Admin') return true;
+  if (
+    user?.id === 'super-admin-sheddy-smith' ||
+    user?.email === 'Shahidmultaniii' ||
+    user?.email === 'admin@malwatrolley.com'
+  ) {
+    return true;
+  }
+  return false;
 };
 
 /**

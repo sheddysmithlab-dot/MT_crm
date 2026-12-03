@@ -20,11 +20,6 @@ import {
   searchCustomers,
   checkDuplicateCustomer
 } from '@/utils/customerModuleHelpers';
-import { isApiModeEnabled } from '@/api/client';
-import { listCustomers, createCustomer as apiCreateCustomer, updateCustomer as apiUpdateCustomer, deleteCustomer as apiDeleteCustomer } from '@/api/customers';
-import { enqueueMutation } from '@/utils/webSyncQueue';
-import { isOnline } from '@/utils/networkStatus';
-import { apiSaveEntity, apiDeleteEntity } from '@/utils/apiEntityStore';
 
 const useCustomerStore = create((set, get) => ({
   customers: [],
@@ -37,30 +32,8 @@ const useCustomerStore = create((set, get) => ({
   error: null,
 
   fetchCustomers: async () => {
-    set({ loading: true, error: null });
+    set((s) => ({ loading: !(s.customers && s.customers.length), error: null }));
     try {
-      // Option B: load from API when web mode + online
-      if (isApiModeEnabled() && isOnline()) {
-        try {
-          const data = await listCustomers({ limit: 500 });
-          const sorted = (data || []).sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
-          const customersList = sorted.filter(c => c.type === 'customer' || !c.type);
-          const leadsList = sorted.filter(c => c.type === 'lead');
-          set({ customers: customersList || [], leads: leadsList || [] });
-          // Mirror into local Dexie for offline reads
-          for (const row of sorted) {
-            try {
-              await dbOperations.put('customers', row);
-            } catch {
-              /* ignore mirror errors */
-            }
-          }
-          return data;
-        } catch (apiErr) {
-          console.warn('[customers] API fetch failed, falling back to local:', apiErr);
-        }
-      }
-
       const data = await dbOperations.getAll('customers');
       // Sort by created_at descending (newest first)
       const sorted = (data || []).sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
@@ -101,54 +74,6 @@ const useCustomerStore = create((set, get) => ({
     set({ loading: true, error: null });
     try {
       console.log('📝 Adding customer with data:', customer);
-
-      // Option B web path
-      if (isApiModeEnabled()) {
-        const id = customer.id || (crypto.randomUUID ? crypto.randomUUID() : `c_${Date.now()}`);
-        const payload = {
-          ...customer,
-          id,
-          type: customer.type || 'customer',
-          updated_at: new Date().toISOString(),
-          created_at: customer.created_at || new Date().toISOString(),
-        };
-
-        let data = payload;
-        if (isOnline()) {
-          try {
-            data = await apiCreateCustomer(payload);
-          } catch (apiErr) {
-            console.warn('[customers] API create failed, queueing:', apiErr);
-            await dbOperations.put('customers', payload);
-            await enqueueMutation({
-              table: 'customers',
-              recordId: id,
-              operation: 'upsert',
-              data: payload,
-            });
-            data = payload;
-            toast.warning('Saved offline — will sync when online');
-          }
-        } else {
-          await dbOperations.put('customers', payload);
-          await enqueueMutation({
-            table: 'customers',
-            recordId: id,
-            operation: 'upsert',
-            data: payload,
-          });
-          toast.warning('Saved offline — will sync when online');
-        }
-
-        set((state) => ({
-          customers: data.type === 'lead' ? state.customers : [data, ...state.customers],
-          leads: data.type === 'lead' ? [data, ...state.leads] : state.leads,
-          loading: false,
-        }));
-        if (isOnline()) toast.success(data.type === 'lead' ? 'Lead added' : 'Customer added');
-        return { success: true, customer: data };
-      }
-
       const result = await saveCustomer(customer, false);
       
       if (!result.success) {
@@ -193,8 +118,19 @@ const useCustomerStore = create((set, get) => ({
   addLead: async (leadData) => {
     set({ loading: true, error: null });
     try {
+      const src = String(leadData?.source || '').toLowerCase();
+      const fromWa = !!leadData?.fromWaCaptureApprove;
+      if ((src === 'whatsapp_web' || src === 'whatsapp') && !fromWa) {
+        const msg = 'WhatsApp leads only after WhatsApp Extension Approve';
+        set({ loading: false, error: msg });
+        toast.error(msg);
+        const err = new Error(msg);
+        err.code = 'WA_APPROVE_REQUIRED';
+        throw err;
+      }
+      const { fromWaCaptureApprove, ...payload } = leadData || {};
       const data = await dbOperations.insert('customers', {
-        ...leadData,
+        ...payload,
         type: 'lead',
         created_at: new Date().toISOString(),
       });
@@ -209,7 +145,9 @@ const useCustomerStore = create((set, get) => ({
     } catch (error) {
       console.error('Error adding lead:', error);
       set({ error: error.message, loading: false });
-      toast.error('Failed to add lead: ' + error.message);
+      if (error?.code !== 'WA_APPROVE_REQUIRED') {
+        toast.error('Failed to add lead: ' + error.message);
+      }
       throw error;
     }
   },
@@ -260,27 +198,6 @@ const useCustomerStore = create((set, get) => ({
   updateCustomer: async (updatedCustomer) => {
     set({ loading: true, error: null });
     try {
-      if (isApiModeEnabled()) {
-        const data = await apiSaveEntity('customers', updatedCustomer, {
-          isUpdate: true,
-          localSave: async (payload) => {
-            await dbOperations.put('customers', payload);
-            return payload;
-          },
-        });
-        set((state) => ({
-          customers: state.customers.map((c) =>
-            c.id === updatedCustomer.id ? data : c
-          ),
-          leads: state.leads.map((l) =>
-            l.id === updatedCustomer.id ? data : l
-          ),
-          loading: false,
-        }));
-        toast.success(data._offline ? 'Updated offline — will sync' : 'Customer updated successfully');
-        return { success: true, customer: data };
-      }
-
       const result = await saveCustomer(updatedCustomer, true);
       
       if (!result.success) {
@@ -314,19 +231,6 @@ const useCustomerStore = create((set, get) => ({
   deleteCustomer: async (customerId) => {
     set({ loading: true, error: null });
     try {
-      if (isApiModeEnabled()) {
-        await apiDeleteEntity('customers', customerId, async (id) => {
-          await dbOperations.delete('customers', id);
-        });
-        set((state) => ({
-          customers: state.customers.filter((c) => c.id !== customerId),
-          leads: state.leads.filter((l) => l.id !== customerId),
-          loading: false,
-        }));
-        toast.success('Customer deleted successfully');
-        return;
-      }
-
       await dbOperations.delete('customers', customerId);
 
       set((state) => ({

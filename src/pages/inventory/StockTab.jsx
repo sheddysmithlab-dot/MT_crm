@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
 import Modal from '@/components/ui/Modal';
@@ -333,6 +333,10 @@ const StockTab = () => {
   const [adjustingItem, setAdjustingItem] = useState(null);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [itemToDelete, setItemToDelete] = useState(null);
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
+  const [isBulkDeleteOpen, setIsBulkDeleteOpen] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState('');
+  const selectAllRef = useRef(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
   const [stockFilter, setStockFilter] = useState('all');
@@ -716,7 +720,73 @@ const StockTab = () => {
     0
   );
 
-  if (loading) {
+  // Rows built only from purchase movements have no inventory_items record to delete
+  const selectableItems = filteredItems.filter((item) => item.fromInventory);
+  const selectedItems = stockItems.filter((item) => item.fromInventory && selectedIds.has(String(item.id)));
+  const visibleSelectedCount = selectableItems.filter((item) => selectedIds.has(String(item.id))).length;
+  const allVisibleSelected = selectableItems.length > 0 && visibleSelectedCount === selectableItems.length;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = visibleSelectedCount > 0 && !allVisibleSelected;
+    }
+  }, [visibleSelectedCount, allVisibleSelected, loading]);
+
+  const toggleRow = (id) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      const key = String(id);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const toggleAllVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) selectableItems.forEach((item) => next.delete(String(item.id)));
+      else selectableItems.forEach((item) => next.add(String(item.id)));
+      return next;
+    });
+  };
+
+  const handleBulkDelete = async () => {
+    const targets = selectedItems;
+    setIsBulkDeleteOpen(false);
+    if (targets.length === 0) return;
+    const deleted = [];
+    const failed = [];
+    try {
+      for (let i = 0; i < targets.length; i += 1) {
+        const item = targets[i];
+        setBulkProgress(`${i + 1} / ${targets.length}`);
+        try {
+          await dbOperations.delete('inventory_items', item.id);
+          deleted.push(String(item.id));
+        } catch (error) {
+          console.error('[Stock] bulk delete failed', item.id, error);
+          failed.push(item.name || item.code || item.id);
+        }
+      }
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        deleted.forEach((id) => next.delete(id));
+        return next;
+      });
+      if (failed.length > 0) {
+        toast.error(`${failed.length} item(s) delete nahi hue: ${failed.slice(0, 5).join(', ')}${failed.length > 5 ? '…' : ''}`);
+      }
+      if (deleted.length > 0) {
+        toast.success(`${deleted.length} stock item${deleted.length !== 1 ? 's' : ''} deleted`);
+      }
+      await fetchStockItems();
+    } finally {
+      setBulkProgress('');
+    }
+  };
+
+  if (loading && !stockItems.length) {
     return (
       <Card>
         <div className="flex items-center justify-center py-4">
@@ -776,6 +846,14 @@ const StockTab = () => {
         message={`Are you sure you want to delete "${itemToDelete?.name}"? This action cannot be undone.`}
       />
 
+      <ConfirmModal
+        isOpen={isBulkDeleteOpen}
+        onClose={() => setIsBulkDeleteOpen(false)}
+        onConfirm={handleBulkDelete}
+        title="Delete Selected Stock Items"
+        message={`${selectedItems.length} stock item(s) permanently delete ho jayenge. Ye wapas nahi aayenge — kya aap sure hain?`}
+      />
+
       {/* Filters and Actions */}
       <Card>
         <div className="space-y-4">
@@ -832,6 +910,27 @@ const StockTab = () => {
           </div>
 
           <div className="flex items-center justify-end space-x-2">
+            {(selectedItems.length > 0 || bulkProgress) && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set())}
+                  disabled={!!bulkProgress}
+                  className="px-2 py-1.5 rounded-md text-xs font-medium text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700"
+                >
+                  Clear selection
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsBulkDeleteOpen(true)}
+                  disabled={!!bulkProgress}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-semibold bg-red-600 text-white hover:bg-red-700 transition-colors disabled:opacity-60"
+                >
+                  <Trash2 className="h-4 w-4" />
+                  {bulkProgress ? `Deleting ${bulkProgress}` : `Delete Selected (${selectedItems.length})`}
+                </button>
+              </>
+            )}
             <Button variant="secondary" onClick={handleSavePDF}>
               <FileText className="h-4 w-4 mr-2" />
               Save PDF
@@ -928,7 +1027,20 @@ const StockTab = () => {
                 <th className="px-2 py-0.5 font-semibold text-gray-700 dark:text-gray-300 text-right">Cost Price</th>
                 <th className="px-2 py-0.5 font-semibold text-gray-700 dark:text-gray-300 text-right">Selling Price</th>
                 <th className="px-2 py-0.5 font-semibold text-gray-700 dark:text-gray-300 text-right">Valuation</th>
-                <th className="px-2 py-0.5 font-semibold text-gray-700 dark:text-gray-300 text-right">Actions</th>
+                <th className="px-2 py-0.5 font-semibold text-gray-700 dark:text-gray-300 text-right">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                    <input
+                      ref={selectAllRef}
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      onChange={toggleAllVisible}
+                      disabled={selectableItems.length === 0 || !!bulkProgress}
+                      title="Select all"
+                      className="h-3.5 w-3.5 cursor-pointer accent-red-600"
+                    />
+                    Actions
+                  </label>
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -938,10 +1050,14 @@ const StockTab = () => {
                   const isOutOfStock = parseFloat(item.current_stock || 0) === 0;
                   const valuation = parseFloat(item.current_stock || 0) * parseFloat(item.cost_price || 0);
 
+                  const isChecked = item.fromInventory && selectedIds.has(String(item.id));
+
                   return (
                     <tr
                       key={item.id}
-                      className="border-b dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800/50 transition-colors"
+                      className={`border-b dark:border-gray-700 transition-colors ${
+                        isChecked ? 'bg-red-50 dark:bg-red-900/20' : 'hover:bg-gray-50 dark:hover:bg-gray-800/50'
+                      }`}
                     >
                       <td className="px-2 py-0.5 text-gray-700 dark:text-dark-text-secondary">
                         {item.code || '-'}
@@ -977,6 +1093,14 @@ const StockTab = () => {
                       </td>
                       <td className="px-2 py-0.5 text-right">
                         <div className="flex justify-end items-center space-x-2">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleRow(item.id)}
+                            disabled={!item.fromInventory || !!bulkProgress}
+                            title={item.fromInventory ? 'Select for bulk delete' : 'Purchase movement se bana item — delete nahi ho sakta'}
+                            className="h-3.5 w-3.5 cursor-pointer accent-red-600 disabled:cursor-not-allowed disabled:opacity-40"
+                          />
                           <Button
                             variant="ghost"
                             className="p-2 h-auto"

@@ -1,7 +1,11 @@
 import { useState, useEffect, useMemo } from 'react';
-import { ClipboardList, Calendar, User, RefreshCw, CheckCircle2, XCircle } from 'lucide-react';
+import { ClipboardList, Calendar, User, RefreshCw, CheckCircle2, XCircle, Lock } from 'lucide-react';
+import { toast } from 'sonner';
 import { dbOperations } from '@/lib/db';
-import { normalizeAssignedManager } from '@/utils/jobAssignment';
+import { normalizeAssignedManager, isDeletedJobRecord } from '@/utils/jobAssignment';
+import { getFinalSettledAmount } from '@/utils/settledAmount';
+import { broadcastDataChange } from '@/utils/dataSync';
+import useAuthManagementStore from '@/store/authManagementStore';
 
 // Maps O&M tab label → DB status value used for filtering
 const STATUS_MAP = {
@@ -42,12 +46,29 @@ const DB_STATUS_COLORS = {
   'deal-not-done':        'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300',
 };
 
+// Statuses that can be set manually from the Overall tab
+const EDITABLE_STATUSES = [
+  { value: 'pending-confirmation', label: 'Waiting for Approval' },
+  { value: 'on-hold',              label: 'Hold for Material' },
+  { value: 'in-progress',          label: 'Work in Progress' },
+  { value: 'completed',            label: 'Completed' },
+];
+
+// Must match EstimateStep's jobsheet → estimate reconcile, otherwise the estimate
+// status gets overwritten the next time the Estimate page loads.
+const JOBSHEET_TO_ESTIMATE_STATUS = {
+  'in-progress': 'pending-confirmation',
+  'on-hold':     'deal-not-done',
+  'completed':   'completed',
+};
+
 // Module badge colours for Overall tab
 const MODULE_COLORS = {
   'Estimate':  'bg-sky-100 text-sky-700 dark:bg-sky-900/30 dark:text-sky-300',
   'JobSheet':  'bg-violet-100 text-violet-700 dark:bg-violet-900/30 dark:text-violet-300',
   'Challan':   'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300',
   'Invoice':   'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300',
+  'WorkOrder': 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300',
 };
 
 const MONTHS = [
@@ -74,9 +95,20 @@ const selectClass =
 // ← set to true to show Amount / Fault / Incentive columns
 const SHOW_FINANCIALS = false;
 
-// Helper: stable key for deduplication in Overall tab
-const vehicleKey = (r) =>
-  `${(r.vehicle_no || '').trim().toLowerCase()}|||${(r.party_name || r.customer_name || '').trim().toLowerCase()}`;
+// Helper: unique job key = estimation date + vehicle (prevents cross-month doubles)
+const normPlate = (v) => String(v || '').replace(/[\s-]/g, '').toLowerCase();
+const jobDateOf = (r) =>
+  String(r?.estimate_date || r?.estimateDate || r?.date || '').slice(0, 10);
+const vehicleKey = (r) => {
+  const d = jobDateOf(r) || 'nodate';
+  const vn = normPlate(r.vehicle_no || r.vehicleNo);
+  const party = String(r.party_name || r.customer_name || '').trim().toLowerCase();
+  return `${d}|||${vn}|||${party}`;
+};
+
+// Plate-only key for fallback linking within OM tabs
+const plateKey = (r) =>
+  `${normPlate(r.vehicle_no || r.vehicleNo)}|||${String(r.party_name || r.customer_name || '').trim().toLowerCase()}`;
 
 const OmTabContent = ({ status, dataSource = 'inspections' }) => {
   const [allRecords, setAllRecords]   = useState([]);
@@ -85,6 +117,7 @@ const OmTabContent = ({ status, dataSource = 'inspections' }) => {
   const [month, setMonth]             = useState(() => String(new Date().getMonth() + 1).padStart(2, '0'));
   const [manager, setManager]         = useState('');
   const [faultMap, setFaultMap]       = useState({});
+  const [savingKey, setSavingKey]     = useState(null);
 
   const config   = STATUS_CONFIG[status] || STATUS_CONFIG['Work in Progress'];
   const dbStatus = STATUS_MAP[status];
@@ -93,14 +126,8 @@ const OmTabContent = ({ status, dataSource = 'inspections' }) => {
   const visibleCols = (isOverall ? 8 : 6) + (SHOW_FINANCIALS ? 3 : 0);
   const baseColSpan = visibleCols;
 
-  // For challan-backed rows the incentive must be based on the settled amount
-  // the customer actually pays, not the computed line-item total. Falls back to
-  // total/grand_total for records (estimates, older challans) without it.
-  const getAmount = (r) => {
-    const settled = parseFloat(r.final_settled_amount);
-    if (!isNaN(settled) && settled > 0) return settled;
-    return parseFloat(r.grand_total || r.total || r.total_amount || 0) || 0;
-  };
+  // Final settled amount is the incentive / amount source of truth (not grand total).
+  const getAmount = (r) => getFinalSettledAmount(r);
 
   const loadRecords = async () => {
     setLoading(true);
@@ -108,55 +135,110 @@ const OmTabContent = ({ status, dataSource = 'inspections' }) => {
       let data = [];
 
       if (dataSource === 'overall') {
-        // Aggregate: estimates + jobsheets + challans
-        // One row per unique vehicle+party, most-advanced module wins
-        const [estimates, jobsheets, challans] = await Promise.all([
+        // Aggregate: estimates + jobsheets + challans + work orders (O&M recent)
+        const [estimatesRaw, jobsheetsRaw, challansRaw, recentJobsRaw, workOrdersRaw] = await Promise.all([
           dbOperations.getAll('estimates'),
           dbOperations.getAll('jobsheets'),
           dbOperations.getAll('sell_challans'),
+          dbOperations.getAll('om_recent_jobs').catch(() => []),
+          dbOperations.getAll('work_orders').catch(() => []),
         ]);
 
-        // Index jobsheets — highest-priority status wins (completed > in-progress > on-hold)
+        const estimates = (estimatesRaw || []).filter((r) => !isDeletedJobRecord(r));
+        const jobsheets = (jobsheetsRaw || []).filter((r) => !isDeletedJobRecord(r));
+        const challans = (challansRaw || []).filter((r) => !isDeletedJobRecord(r));
+        const completedSheetIds = new Set(
+          jobsheets.filter((j) => String(j.status || '').toLowerCase() === 'completed').map((j) => String(j.id))
+        );
+        const isOmVisible = (r) => {
+          if (isDeletedJobRecord(r)) return false;
+          if (r.om_visible === 0 || r.om_visible === false || r.om_visible === '0') return false;
+          const jsId = r.jobsheet_id || r.jobsheetId;
+          if (jsId && completedSheetIds.has(String(jsId))) return false;
+          return true;
+        };
+        const recentJobs = (recentJobsRaw || []).filter(isOmVisible);
+        const workOrders = (workOrdersRaw || []).filter(isOmVisible);
+
+        // Index jobsheets — prefer same date+vehicle, fallback plate+party only
         const jsPriority = { completed: 3, 'in-progress': 2, 'on-hold': 1 };
         const jsMap = new Map();
+        const jsByPlate = new Map();
         (jobsheets || []).forEach((r) => {
           const k = vehicleKey(r);
           const ex = jsMap.get(k);
           if (!ex || (jsPriority[r.status] || 0) > (jsPriority[ex.status] || 0)) jsMap.set(k, r);
+          const pk = plateKey(r);
+          const exP = jsByPlate.get(pk);
+          if (!exP || (jsPriority[r.status] || 0) > (jsPriority[exP.status] || 0)) jsByPlate.set(pk, r);
         });
 
-        // Index challans by vehicle+party
+        // Index challans by date+vehicle and plate+party fallback
         const challanMap = new Map();
+        const challanByPlate = new Map();
         (challans || []).forEach((r) => {
-          challanMap.set(vehicleKey({ ...r, party_name: r.party_name || r.customer_name }), r);
+          const row = { ...r, party_name: r.party_name || r.customer_name };
+          challanMap.set(vehicleKey(row), r);
+          challanByPlate.set(plateKey(row), r);
         });
 
         // Build one row per estimate, enriched with actual operational status
         data = (estimates || []).map((est) => {
           const k = vehicleKey(est);
-          if (challanMap.has(k)) {
-            // Completed via challan → use the challan's settled amount (not the
-            // estimate's total) so the incentive matches the Labour Bill.
-            const ch = challanMap.get(k);
+          const pk = plateKey(est);
+          const ch = challanMap.get(k) || challanByPlate.get(pk);
+          if (ch) {
             return {
               ...est,
               final_settled_amount: ch.final_settled_amount ?? ch.total,
               total:                ch.total ?? est.total,
               _omStatus: 'completed',
               _module: 'Challan',
+              _estimateId: est.id,
             };
           }
-          const js = jsMap.get(k);
+          const js = jsMap.get(k) || jsByPlate.get(pk);
           if (js) {
-            return { ...est, _omStatus: js.status,     _module: 'JobSheet' };
+            return { ...est, _omStatus: js.status, _module: 'JobSheet', _estimateId: est.id, _jobsheetId: js.id };
           }
-          return { ...est, _omStatus: est.status,      _module: 'Estimate' };
+          return { ...est, _omStatus: est.status, _module: 'Estimate', _estimateId: est.id };
+        });
+
+        // Append Work Orders / Recent Jobs not already covered (and not tied to completed sheets)
+        const seen = new Set(data.map(vehicleKey));
+        (recentJobs || []).forEach((r) => {
+          const k = vehicleKey(r);
+          if (seen.has(k)) return;
+          seen.add(k);
+          data.push({
+            ...r,
+            _omStatus: r.status || 'in-progress',
+            _module: 'WorkOrder',
+            _sourceTable: 'om_recent_jobs',
+            party_name: r.party_name || r.customer_name || '',
+            phone: r.phone || r.contact_no || '',
+          });
+        });
+        (workOrders || []).forEach((r) => {
+          const k = vehicleKey(r);
+          if (seen.has(k)) return;
+          seen.add(k);
+          data.push({
+            ...r,
+            _omStatus: r.status === 'open' ? 'in-progress' : (r.status || 'in-progress'),
+            _module: 'WorkOrder',
+            _sourceTable: 'work_orders',
+            party_name: r.party_name || r.customer_name || '',
+            phone: r.phone || r.contact_no || '',
+          });
         });
 
       } else if (dataSource === 'challan_invoice') {
-        const [challans, invoices] = await Promise.all([
+        const [challans, invoices, estimates, jobsheets] = await Promise.all([
           dbOperations.getAll('sell_challans'),
           dbOperations.getAll('invoices'),
+          dbOperations.getAll('estimates').catch(() => []),
+          dbOperations.getAll('jobsheets').catch(() => []),
         ]);
         const normChallan = (challans || []).map((r) => ({
           ...r,
@@ -172,12 +254,56 @@ const OmTabContent = ({ status, dataSource = 'inspections' }) => {
           party_name: r.party_name || r.customer_name || '',
           phone:      r.phone || r.contact_no || '',
         }));
-        data = [...normChallan, ...normInvoice];
+        // Jobs marked Completed from the Overall tab that have no labour bill yet
+        const challanPlates = new Set(normChallan.map(plateKey));
+        const manualSeen = new Set();
+        const manualCompleted = [...(jobsheets || []), ...(estimates || [])]
+          .filter((r) => r.status === 'completed' && r.status_source === 'om')
+          .map((r) => ({ ...r, party_name: r.party_name || r.customer_name || '' }))
+          .filter((r) => {
+            const pk = plateKey(r);
+            if (challanPlates.has(pk) || manualSeen.has(pk)) return false;
+            manualSeen.add(pk);
+            return true;
+          })
+          .map((r) => ({
+            ...r,
+            _source:  'Marked Completed',
+            ref_no:   '',
+            phone:    r.phone || r.contact_no || '',
+          }));
+        data = [...normChallan, ...normInvoice, ...manualCompleted];
 
       } else {
         const tableMap = { estimates: 'estimates', jobsheets: 'jobsheets' };
         const table = tableMap[dataSource] || 'inspections';
         data = await dbOperations.getAll(table);
+
+        // WIP / Hold: also show open work orders from Job Sheet Generate
+        if (dataSource === 'jobsheets') {
+          const [workOrders, estimates] = await Promise.all([
+            dbOperations.getAll('work_orders').catch(() => []),
+            dbOperations.getAll('estimates').catch(() => []),
+          ]);
+          const extras = (workOrders || [])
+            .filter((w) => !w.deleted_at && (w.status === 'open' || w.status === 'in-progress' || w.status === 'on-hold' || !w.status))
+            .map((w) => ({
+              ...w,
+              party_name: w.party_name || w.customer_name || '',
+              phone: w.phone || w.contact_no || '',
+              status: w.status === 'open' ? 'in-progress' : (w.status || 'in-progress'),
+              _module: 'WorkOrder',
+            }));
+
+          // Estimates moved to WIP / Hold from the Overall tab before a job sheet exists
+          const sheetPlates = new Set((data || []).map(plateKey));
+          const estimateExtras = (estimates || [])
+            .filter((e) => e.status === 'in-progress' || e.status === 'on-hold')
+            .map((e) => ({ ...e, party_name: e.party_name || e.customer_name || '', _module: 'Estimate' }))
+            .filter((e) => !sheetPlates.has(plateKey(e)));
+
+          data = [...(data || []), ...extras, ...estimateExtras];
+        }
       }
 
       const sorted = (data || []).sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
@@ -229,6 +355,55 @@ const OmTabContent = ({ status, dataSource = 'inspections' }) => {
     }
     return list;
   }, [allRecords, dataSource, dbStatus, month, manager, search]);
+
+  const rowKeyOf = (r) => `${r._module || ''}:${r.id || ''}`;
+
+  const handleStatusChange = async (r, target) => {
+    const current = r._omStatus || r.status;
+    if (!target || target === current) return;
+    const label = EDITABLE_STATUSES.find((s) => s.value === target)?.label || target;
+    const ok = window.confirm(
+      `${r.vehicle_no || 'Vehicle'} (${r.party_name || '—'}) ka status "${label}" kar dein?\n\nYe poore CRM (Jobs, O&M tabs) mein update ho jayega.`
+    );
+    if (!ok) return;
+
+    const user = useAuthManagementStore.getState()?.user;
+    const stamp = {
+      status_source: 'om',
+      status_updated_at: new Date().toISOString(),
+      status_updated_by: user?.name || user?.username || user?.email || '',
+    };
+
+    setSavingKey(rowKeyOf(r));
+    try {
+      if (r._jobsheetId) {
+        await dbOperations.update('jobsheets', r._jobsheetId, { status: target, ...stamp });
+        broadcastDataChange('jobsheets', 'updated', { id: r._jobsheetId });
+        if (r._estimateId) {
+          await dbOperations.update('estimates', r._estimateId, {
+            status: JOBSHEET_TO_ESTIMATE_STATUS[target] || target,
+            ...stamp,
+          });
+          broadcastDataChange('estimates', 'updated', { id: r._estimateId });
+        }
+      } else if (r._estimateId) {
+        await dbOperations.update('estimates', r._estimateId, { status: target, ...stamp });
+        broadcastDataChange('estimates', 'updated', { id: r._estimateId });
+      } else if (r._sourceTable && r.id) {
+        await dbOperations.update(r._sourceTable, r.id, { status: target, ...stamp });
+        broadcastDataChange(r._sourceTable, 'updated', { id: r.id });
+      } else {
+        throw new Error('Linked record nahi mila');
+      }
+      toast.success(`${r.vehicle_no || 'Vehicle'} → ${label}`);
+      await loadRecords();
+    } catch (e) {
+      console.error('[O&M] status update failed', e);
+      toast.error(`Status update nahi hua: ${e?.message || e}`);
+    } finally {
+      setSavingKey(null);
+    }
+  };
 
   const toggleFault = (id) =>
     setFaultMap((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -317,7 +492,7 @@ const OmTabContent = ({ status, dataSource = 'inspections' }) => {
           </thead>
 
           <tbody className="bg-white dark:bg-dark-card divide-y divide-gray-100 dark:divide-gray-700">
-            {loading ? (
+            {loading && !allRecords.length ? (
               <tr>
                 <td colSpan={baseColSpan + 1} className="px-4 py-16 text-center">
                   <div className="flex flex-col items-center gap-3 text-gray-400 dark:text-gray-500">
@@ -356,11 +531,37 @@ const OmTabContent = ({ status, dataSource = 'inspections' }) => {
                           {r._module || '—'}
                         </span>
                       </td>
-                      {/* Status: operational status */}
+                      {/* Status: operational status (editable unless a labour bill exists) */}
                       <td className="px-4 py-1.5">
-                        <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${DB_STATUS_COLORS[effectiveStatus] || 'bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-300'}`}>
-                          {DB_STATUS_LABELS[effectiveStatus] || effectiveStatus || 'N/A'}
-                        </span>
+                        {r._module === 'Challan' ? (
+                          <span
+                            title="Labour bill (challan) ban chuka hai — status Completed hi rahega"
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium ${DB_STATUS_COLORS[effectiveStatus] || 'bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-300'}`}
+                          >
+                            {DB_STATUS_LABELS[effectiveStatus] || effectiveStatus || 'N/A'}
+                            <Lock className="w-2.5 h-2.5 opacity-60" />
+                          </span>
+                        ) : (
+                          <select
+                            value={effectiveStatus || ''}
+                            disabled={savingKey !== null}
+                            onChange={(e) => handleStatusChange(r, e.target.value)}
+                            title="Status badlein"
+                            className={`px-2 py-0.5 rounded-full text-xs font-medium border-0 cursor-pointer focus:outline-none focus:ring-2 focus:ring-brand-red disabled:cursor-wait disabled:opacity-60 ${DB_STATUS_COLORS[effectiveStatus] || 'bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-300'}`}
+                          >
+                            {!EDITABLE_STATUSES.some((s) => s.value === effectiveStatus) && (
+                              <option value={effectiveStatus || ''} disabled>
+                                {DB_STATUS_LABELS[effectiveStatus] || effectiveStatus || 'N/A'}
+                              </option>
+                            )}
+                            {EDITABLE_STATUSES.map((s) => (
+                              <option key={s.value} value={s.value}>{s.label}</option>
+                            ))}
+                          </select>
+                        )}
+                        {savingKey === rowKeyOf(r) && (
+                          <RefreshCw className="inline-block ml-1.5 w-3 h-3 animate-spin text-gray-400" />
+                        )}
                       </td>
                     </>}
 
@@ -369,8 +570,12 @@ const OmTabContent = ({ status, dataSource = 'inspections' }) => {
                     <td className="px-4 py-1.5 font-semibold text-gray-900 dark:text-white whitespace-nowrap">
                       {r.vehicle_no || '—'}
                       {r._source && (
-                        <span className={`ml-2 text-xs font-medium px-1.5 py-0.5 rounded ${r._source === 'Invoice' ? 'bg-blue-100 text-blue-700' : 'bg-green-100 text-green-700'}`}>
-                          {r._source}: {r.ref_no || ''}
+                        <span className={`ml-2 text-xs font-medium px-1.5 py-0.5 rounded ${
+                          r._source === 'Invoice' ? 'bg-blue-100 text-blue-700'
+                            : r._source === 'Challan' ? 'bg-green-100 text-green-700'
+                              : 'bg-amber-100 text-amber-800'
+                        }`}>
+                          {r._source}{r.ref_no ? `: ${r.ref_no}` : ''}
                         </span>
                       )}
                     </td>

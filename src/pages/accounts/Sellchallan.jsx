@@ -4,6 +4,7 @@ import Button from '@/components/ui/Button';
 import Modal from '@/components/ui/Modal';
 import { toast } from 'sonner';
 import { PlusCircle, Trash2, Eye, Edit, Download, Printer } from 'lucide-react';
+import SendForApprovalButton from '@/components/approvals/SendForApprovalButton';
 import { dbOperations } from '@/lib/db';
 import { jsPDF } from 'jspdf';
 import { openPrintPreview, PRINT_PRESETS } from '@/utils/printHelpers';
@@ -111,7 +112,7 @@ const SellChallan = () => {
           }
           
           // Save ledger to backend
-          if (window.electron?.fs?.writeFile) {
+          if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
             const updatedLedger = await dbOperations.getAll('customer_ledger_entries');
             await window.electron.fs.writeFile(
               'C:/malwa-crm/Data_base/customer/Ledger.json',
@@ -228,7 +229,7 @@ const SellChallan = () => {
         </div>
 
         {/* Challans Table */}
-        {loading ? (
+        {loading && !challans.length ? (
           <div className="text-center py-4">
             <p className="text-gray-500 dark:text-gray-400">Loading...</p>
           </div>
@@ -343,6 +344,18 @@ const SellChallan = () => {
                 <Download className="h-4 w-4 mr-1" />
                 Save PDF
               </Button>
+              <SendForApprovalButton
+                size="sm"
+                buildPayload={() => ({
+                  request_type: 'sell_challan',
+                  vehicle_no: viewingChallan?.vehicle_no || viewingChallan?.vehicleNo,
+                  party_name: viewingChallan?.party_name || viewingChallan?.partyName,
+                  amount: viewingChallan?.grand_total || viewingChallan?.total || viewingChallan?.final_settled_amount,
+                  reference_type: 'sell_challans',
+                  reference_id: viewingChallan?.id || null,
+                  message: `Sell challan approval.\nChallan: ${viewingChallan?.challan_no || '—'}\nVehicle: ${viewingChallan?.vehicle_no || '—'}`,
+                })}
+              />
             </div>
 
             {/* Challan Details */}

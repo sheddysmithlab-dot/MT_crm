@@ -1,0 +1,27 @@
+{
+  "name": "Malwa Trolley Indore",
+  "short_name": "Malwa Trolley",
+  "description": "Truck body builders in Indore — dumper, tipper, trailer fabrication and insurance repair.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "lang": "en-IN",
+  "dir": "ltr",
+  "categories": ["business", "automotive"],
+  "icons": [
+    {
+      "src": "/data_master/logo.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/data_master/logo.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

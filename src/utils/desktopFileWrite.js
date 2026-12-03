@@ -1,13 +1,11 @@
-import { isApiModeEnabled } from '@/api/client';
+import { LEGACY_C_DRIVE_SYNC_ENABLED } from '@/utils/disableLegacyCDriveSync';
 
 /**
- * Legacy desktop JSON file writes — no-op in web API mode.
+ * Legacy desktop JSON file writes. C:/malwa-crm pull/push is off.
  */
-export async function writeDesktopJson(filePath, data) {
-  if (isApiModeEnabled()) return { skipped: true };
-  if (typeof window === 'undefined' || !window.electron?.fs?.writeFile) {
-    return { skipped: true };
+export async function writeDesktopJson() {
+  if (!LEGACY_C_DRIVE_SYNC_ENABLED) {
+    return { skipped: true, reason: 'legacy-c-drive-sync-disabled' };
   }
-  const payload = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
-  return window.electron.fs.writeFile(filePath, payload);
+  return { skipped: true, reason: 'legacy-c-drive-sync-disabled' };
 }

@@ -1,9 +1,11 @@
 import { useState, useEffect } from 'react';
+import useBackgroundRefresh from '@/hooks/useBackgroundRefresh';
 import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
 import Modal from '@/components/ui/Modal';
 import { toast } from 'sonner';
 import { PlusCircle, Trash2, Plus, Eye, Edit, Download, Printer } from 'lucide-react';
+import SendForApprovalButton from '@/components/approvals/SendForApprovalButton';
 import { dbOperations } from '@/lib/db';
 import { broadcastDataChange } from '@/utils/dataSync';
 import { saveRateListMemory } from '@/utils/rateListMemory';
@@ -22,6 +24,7 @@ const PurchaseInvoiceForm = ({ onClose, onSave, editData }) => {
     igst: 18,
     cgst: 9,
     sgst: 9,
+    is_paid: false,
   });
   const [materials, setMaterials] = useState([
     {
@@ -53,6 +56,11 @@ const PurchaseInvoiceForm = ({ onClose, onSave, editData }) => {
         igst: editData.igst || 18,
         cgst: editData.cgst || 9,
         sgst: editData.sgst || 9,
+        is_paid: !!(
+          editData.is_paid ||
+          editData.payment_status === 'paid' ||
+          (parseFloat(editData.paid_amount) || 0) > 0
+        ),
       });
       
       if (editData.materials && editData.materials.length > 0) {
@@ -82,6 +90,7 @@ const PurchaseInvoiceForm = ({ onClose, onSave, editData }) => {
         igst: 18,
         cgst: 9,
         sgst: 9,
+        is_paid: false,
       });
       setMaterials([
         {
@@ -153,8 +162,8 @@ const PurchaseInvoiceForm = ({ onClose, onSave, editData }) => {
   };
 
   const handleChange = (e) => {
-    const { name, value } = e.target;
-    setFormData({ ...formData, [name]: value });
+    const { name, value, type, checked } = e.target;
+    setFormData({ ...formData, [name]: type === 'checkbox' ? checked : value });
   };
 
   const handleMaterialChange = (id, field, value) => {
@@ -268,6 +277,8 @@ const PurchaseInvoiceForm = ({ onClose, onSave, editData }) => {
 
     const validExtras = extras.filter(e => e.description && e.amount);
     
+    const totalAmount = parseFloat(amounts.total) || 0;
+    const isPaid = !!formData.is_paid;
     const purchaseData = {
       ...formData,
       supplier_name: selectedSupplier?.name || '',
@@ -276,7 +287,12 @@ const PurchaseInvoiceForm = ({ onClose, onSave, editData }) => {
       subtotal: parseFloat(amounts.subtotal),
       gst_amount: parseFloat(amounts.gstAmount),
       extras_total: parseFloat(amounts.extrasTotal),
-      total_amount: parseFloat(amounts.total),
+      total_amount: totalAmount,
+      is_paid: isPaid,
+      payment_status: isPaid ? 'paid' : 'unpaid',
+      payment_mode: isPaid ? 'cash' : '',
+      paid_amount: isPaid ? totalAmount : 0,
+      balance_amount: isPaid ? 0 : totalAmount,
       created_at: new Date().toISOString(),
     };
 
@@ -615,6 +631,23 @@ const PurchaseInvoiceForm = ({ onClose, onSave, editData }) => {
             <span className="text-gray-900 dark:text-dark-text">Total Amount:</span>
             <span className="text-brand-red">₹{totals.total}</span>
           </div>
+          <label className="mt-3 flex items-start gap-2 cursor-pointer select-none rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 dark:border-emerald-800 dark:bg-emerald-900/20">
+            <input
+              type="checkbox"
+              name="is_paid"
+              checked={!!formData.is_paid}
+              onChange={handleChange}
+              className="mt-0.5 h-4 w-4 accent-emerald-600 cursor-pointer"
+            />
+            <span>
+              <span className="block text-sm font-semibold text-emerald-800 dark:text-emerald-200">
+                Paid (Nagad / Cash)
+              </span>
+              <span className="block text-xs text-emerald-700/80 dark:text-emerald-300/80">
+                Tick karo to supplier ledger me cash payment entry auto banegi — credit purchase nahi rahegi.
+              </span>
+            </span>
+          </label>
         </div>
 
         {/* Action Buttons */}
@@ -649,26 +682,8 @@ const Purchase = () => {
     loadSuppliers();
   }, []);
 
-  // Auto-refresh when page becomes visible or focused
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (!document.hidden) {
-        loadPurchases();
-      }
-    };
-
-    const handleFocus = () => {
-      loadPurchases();
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', handleFocus);
-
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', handleFocus);
-    };
-  }, []);
+  // Silent, throttled background refresh when the tab regains focus
+  useBackgroundRefresh(() => loadPurchases());
 
   const loadSuppliers = async () => {
     try {
@@ -759,21 +774,33 @@ const Purchase = () => {
         }
       }
       
+      const purchasePayload = {
+        invoice_no: purchaseData.invoice_no,
+        invoice_date: purchaseData.invoice_date,
+        supplier_id: purchaseData.supplier_id,
+        supplier_name: purchaseData.supplier_name,
+        gst_type: purchaseData.gst_type,
+        igst: purchaseData.igst,
+        cgst: purchaseData.cgst,
+        sgst: purchaseData.sgst,
+        subtotal: purchaseData.subtotal,
+        gst_amount: purchaseData.gst_amount,
+        extras: purchaseData.extras || [],
+        extras_total: purchaseData.extras_total || 0,
+        total_amount: purchaseData.total_amount,
+        materials: purchaseData.materials,
+        is_paid: !!purchaseData.is_paid,
+        payment_status: purchaseData.payment_status || (purchaseData.is_paid ? 'paid' : 'unpaid'),
+        payment_mode: purchaseData.is_paid ? 'cash' : '',
+        paid_amount: purchaseData.is_paid ? purchaseData.total_amount : 0,
+        balance_amount: purchaseData.is_paid ? 0 : purchaseData.total_amount,
+        status: purchaseData.is_paid ? 'paid' : 'unpaid',
+      };
+
       if (isEditing) {
         // Update existing purchase
         await dbOperations.update('purchases', purchaseId, {
-          invoice_no: purchaseData.invoice_no,
-          invoice_date: purchaseData.invoice_date,
-          supplier_id: purchaseData.supplier_id,
-          supplier_name: purchaseData.supplier_name,
-          gst_type: purchaseData.gst_type,
-          igst: purchaseData.igst,
-          cgst: purchaseData.cgst,
-          sgst: purchaseData.sgst,
-          subtotal: purchaseData.subtotal,
-          gst_amount: purchaseData.gst_amount,
-          total_amount: purchaseData.total_amount,
-          materials: purchaseData.materials,
+          ...purchasePayload,
           updated_at: new Date().toISOString(),
         });
         
@@ -797,30 +824,39 @@ const Purchase = () => {
           await dbOperations.delete('rate_history', rate.id);
         }
         
-        // Delete old supplier ledger entries
+        // Delete old supplier ledger entries for this purchase (+ linked cash payment)
+        const voucherId = `pv_${purchaseId}`;
         const oldLedgerEntries = await dbOperations.getAll('supplier_ledger_entries');
         const ledgerEntriesToDelete = oldLedgerEntries.filter(e => 
-          e.reference_id === purchaseId && e.reference_type === 'purchase'
+          (e.reference_id === purchaseId && (e.reference_type === 'purchase' || e.reference_type === 'purchase_payment')) ||
+          e.id === `sle_pur_${purchaseId}` ||
+          e.id === `sle_pay_${purchaseId}` ||
+          (e.reference_type === 'voucher' && e.reference_id === voucherId)
         );
         for (const entry of ledgerEntriesToDelete) {
           await dbOperations.delete('supplier_ledger_entries', entry.id);
+        }
+
+        // Delete previous auto cash voucher for this purchase (if any)
+        try {
+          const oldVouchers = await dbOperations.getAll('vouchers');
+          const vouchersToDelete = (oldVouchers || []).filter(
+            (v) =>
+              v.id === voucherId ||
+              (v.reference_type === 'purchase_payment' && v.reference_id === purchaseId) ||
+              (v.purchase_id === purchaseId && v.source === 'purchase_paid')
+          );
+          for (const voucher of vouchersToDelete) {
+            await dbOperations.delete('vouchers', voucher.id);
+          }
+        } catch (voucherCleanupError) {
+          console.warn('Purchase paid voucher cleanup failed:', voucherCleanupError);
         }
       } else {
         // Create new purchase
         await dbOperations.insert('purchases', {
           id: purchaseId,
-          invoice_no: purchaseData.invoice_no,
-          invoice_date: purchaseData.invoice_date,
-          supplier_id: purchaseData.supplier_id,
-          supplier_name: purchaseData.supplier_name,
-          gst_type: purchaseData.gst_type,
-          igst: purchaseData.igst,
-          cgst: purchaseData.cgst,
-          sgst: purchaseData.sgst,
-          subtotal: purchaseData.subtotal,
-          gst_amount: purchaseData.gst_amount,
-          total_amount: purchaseData.total_amount,
-          materials: purchaseData.materials,
+          ...purchasePayload,
           created_at: purchaseData.created_at,
         });
       }
@@ -913,6 +949,7 @@ const Purchase = () => {
       // 3. Create supplier ledger entry (CREDIT - liability)
       const category = purchaseData.materials && purchaseData.materials.length > 0 ? purchaseData.materials[0].category_id : '';
       await dbOperations.insert('supplier_ledger_entries', {
+        id: `sle_pur_${purchaseId}`,
         supplier_id: purchaseData.supplier_id,
         entry_date: purchaseData.invoice_date,
         particulars: `Purchase Invoice - ${purchaseData.invoice_no}`,
@@ -921,10 +958,65 @@ const Purchase = () => {
         reference_id: purchaseId,
         debit_amount: 0,
         credit_amount: purchaseData.total_amount,
+        credit: purchaseData.total_amount,
+        debit: 0,
         entry_type: 'purchase',
         category,
         created_at: new Date().toISOString(),
       });
+
+      // 3b. Paid (Nagad) → cash voucher + supplier ledger DEBIT payment (settles the bill)
+      if (purchaseData.is_paid && purchaseData.total_amount > 0) {
+        const voucherId = `pv_${purchaseId}`;
+        const voucherNo = `CASH-${purchaseData.invoice_no}`;
+        const voucherRecord = {
+          id: voucherId,
+          voucher_no: voucherNo,
+          voucher_date: purchaseData.invoice_date,
+          date: purchaseData.invoice_date,
+          payee_type: 'supplier',
+          payee_id: purchaseData.supplier_id,
+          payee_name: purchaseData.supplier_name,
+          amount: purchaseData.total_amount,
+          particulars: `Cash Payment (Nagad) - Purchase ${purchaseData.invoice_no}`,
+          payment_mode: 'cash',
+          reference_type: 'purchase_payment',
+          reference_id: purchaseId,
+          purchase_id: purchaseId,
+          source: 'purchase_paid',
+          created_at: new Date().toISOString(),
+        };
+        await dbOperations.insert('vouchers', voucherRecord);
+
+        // Same shape as Accounts → Voucher so Supplier Ledger merge won't double-count.
+        await dbOperations.insert('supplier_ledger_entries', {
+          id: `sle_pay_${purchaseId}`,
+          supplier_id: purchaseData.supplier_id,
+          entry_date: purchaseData.invoice_date,
+          particulars: `Cash Payment (Nagad) - ${purchaseData.invoice_no}`,
+          category: 'Payment',
+          reference_no: voucherNo,
+          reference_type: 'voucher',
+          reference_id: voucherId,
+          debit_amount: purchaseData.total_amount,
+          credit_amount: 0,
+          debit: purchaseData.total_amount,
+          credit: 0,
+          payment_mode: 'cash',
+          entry_type: 'payment',
+          created_at: new Date().toISOString(),
+        });
+
+        broadcastDataChange('voucher', 'created', {
+          voucher: voucherRecord,
+          payee_type: 'supplier',
+          payee_id: purchaseData.supplier_id,
+        });
+        broadcastDataChange('supplier_ledger_entries', 'created', {
+          supplier_id: purchaseData.supplier_id,
+          reference_id: purchaseId,
+        });
+      }
 
       // 4. Add to GST Ledger
       try {
@@ -952,9 +1044,17 @@ const Purchase = () => {
 
       // Success message and close form
       if (isEditing) {
-        toast.success('Purchase invoice updated successfully!');
+        toast.success(
+          purchaseData.is_paid
+            ? 'Purchase updated + Nagad payment settled'
+            : 'Purchase invoice updated successfully!'
+        );
       } else {
-        toast.success(`Purchase invoice saved successfully! ${purchaseData.materials.length} materials added to stock.`);
+        toast.success(
+          purchaseData.is_paid
+            ? `Purchase saved + Cash (Nagad) payment of ₹${Number(purchaseData.total_amount).toLocaleString('en-IN')} recorded`
+            : `Purchase invoice saved successfully! ${purchaseData.materials.length} materials added to stock.`
+        );
       }
       
       // Broadcast data change to supplier ledger
@@ -962,7 +1062,8 @@ const Purchase = () => {
         purchase_id: purchaseId,
         supplier_id: purchaseData.supplier_id,
         invoice_no: purchaseData.invoice_no,
-        amount: purchaseData.total_amount
+        amount: purchaseData.total_amount,
+        is_paid: !!purchaseData.is_paid,
       });
       
       setShowForm(false);
@@ -994,8 +1095,11 @@ const Purchase = () => {
           // Find and delete ledger entries for this purchase
           const ledgerEntriesToDelete = allLedgerEntries.filter(entry => 
             entry.supplier_id === purchase.supplier_id &&
-            (entry.reference_id === id || 
-             (entry.reference_type === 'purchase' && purchase.invoice_no && entry.description?.includes(purchase.invoice_no)))
+            (entry.reference_id === id ||
+             entry.id === `sle_pur_${id}` ||
+             entry.id === `sle_pay_${id}` ||
+             (entry.reference_type === 'purchase' && purchase.invoice_no && entry.description?.includes(purchase.invoice_no)) ||
+             (entry.reference_type === 'purchase_payment' && entry.reference_id === id))
           );
           
           console.log('Deleting supplier ledger entries for purchase:', ledgerEntriesToDelete.length);
@@ -1004,9 +1108,26 @@ const Purchase = () => {
             await dbOperations.delete('supplier_ledger_entries', entry.id);
             broadcastDataChange('supplier_ledger_entries', 'delete', { id: entry.id, supplier_id: entry.supplier_id });
           }
+
+          // Delete auto cash voucher created from Paid (Nagad)
+          try {
+            const allVouchers = await dbOperations.getAll('vouchers');
+            const vouchersToDelete = (allVouchers || []).filter(
+              (v) =>
+                v.id === `pv_${id}` ||
+                (v.reference_type === 'purchase_payment' && v.reference_id === id) ||
+                (v.purchase_id === id && v.source === 'purchase_paid')
+            );
+            for (const voucher of vouchersToDelete) {
+              await dbOperations.delete('vouchers', voucher.id);
+              broadcastDataChange('voucher', 'delete', { id: voucher.id, payee_type: 'supplier', payee_id: purchase.supplier_id });
+            }
+          } catch (voucherDeleteError) {
+            console.warn('Failed to delete purchase cash voucher:', voucherDeleteError);
+          }
           
           // Save ledger to backend
-          if (window.electron?.fs?.writeFile) {
+          if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
             const updatedLedger = await dbOperations.getAll('supplier_ledger_entries');
             await window.electron.fs.writeFile(
               'C:/malwa-crm/Data_base/supplier/Ledger.json',
@@ -1084,21 +1205,23 @@ const Purchase = () => {
     }
   };
 
-  const handleSavePDF = () => {
+  const handleSavePDF = async () => {
     const input = document.getElementById('purchase-invoice-print-view');
-    import('html2canvas').then(html2canvas => {
-      import('jspdf').then(({ default: jsPDF }) => {
-        html2canvas.default(input, { scale: 2 }).then((canvas) => {
-          const imgData = canvas.toDataURL('image/png');
-          const pdf = new jsPDF('p', 'mm', 'a4');
-          const pdfWidth = pdf.internal.pageSize.getWidth();
-          const pdfHeight = (canvas.height * pdfWidth) / canvas.width;
-          pdf.addImage(imgData, 'PNG', 0, 0, pdfWidth, pdfHeight);
-          const filename = viewingInvoice?.invoice_no ? `purchase_${viewingInvoice.invoice_no}.pdf` : 'purchase_invoice.pdf';
-          pdf.save(filename);
-        });
-      });
-    });
+    if (!input) return;
+    try {
+      const { html2canvasExport } = await import('@/utils/printHelpers');
+      const { default: jsPDF } = await import('jspdf');
+      const canvas = await html2canvasExport(input, { scale: 2 });
+      const imgData = canvas.toDataURL('image/png');
+      const pdf = new jsPDF('p', 'mm', 'a4');
+      const pdfWidth = pdf.internal.pageSize.getWidth();
+      const pdfHeight = (canvas.height * pdfWidth) / canvas.width;
+      pdf.addImage(imgData, 'PNG', 0, 0, pdfWidth, pdfHeight);
+      const filename = viewingInvoice?.invoice_no ? `purchase_${viewingInvoice.invoice_no}.pdf` : 'purchase_invoice.pdf';
+      pdf.save(filename);
+    } catch (err) {
+      console.error(err);
+    }
   };
 
   return (
@@ -1166,7 +1289,7 @@ const Purchase = () => {
           </div>
         </div>
 
-        {loading ? (
+        {loading && !purchases.length ? (
           <div className="text-center py-4">
             <p className="text-gray-500 dark:text-gray-400">Loading...</p>
           </div>
@@ -1190,11 +1313,19 @@ const Purchase = () => {
                   <th className="px-2 py-1 text-left text-xs font-medium text-gray-700 dark:text-gray-300 uppercase">Category</th>
                   <th className="px-2 py-1 text-left text-xs font-medium text-gray-700 dark:text-gray-300 uppercase">GST</th>
                   <th className="px-2 py-1 text-left text-xs font-medium text-gray-700 dark:text-gray-300 uppercase">Total</th>
+                  <th className="px-2 py-1 text-left text-xs font-medium text-gray-700 dark:text-gray-300 uppercase">Payment</th>
                   <th className="px-2 py-1 text-left text-xs font-medium text-gray-700 dark:text-gray-300 uppercase">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-200 dark:divide-gray-700">
-                {filteredPurchases.map((purchase) => (
+                {filteredPurchases.map((purchase) => {
+                  const isPaid = !!(
+                    purchase.is_paid ||
+                    purchase.payment_status === 'paid' ||
+                    purchase.status === 'paid' ||
+                    (parseFloat(purchase.paid_amount) || 0) > 0
+                  );
+                  return (
                   <tr key={purchase.id} className="hover:bg-gray-50 dark:hover:bg-gray-800">
                     <td className="px-2 py-1 text-sm text-gray-900 dark:text-dark-text">{purchase.invoice_no}</td>
                     <td className="px-2 py-1 text-sm text-gray-900 dark:text-dark-text">
@@ -1207,6 +1338,17 @@ const Purchase = () => {
                     <td className="px-2 py-1 text-sm text-gray-900 dark:text-dark-text">₹{Number(purchase.gst_amount || 0).toFixed(2)}</td>
                     <td className="px-2 py-1 text-sm font-medium text-gray-900 dark:text-dark-text">
                       ₹{Number(purchase.total_amount || 0).toFixed(2)}
+                    </td>
+                    <td className="px-2 py-1 text-sm">
+                      {isPaid ? (
+                        <span className="inline-flex items-center rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200">
+                          Paid · Cash
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-800 dark:bg-amber-900/40 dark:text-amber-200">
+                          Credit
+                        </span>
+                      )}
                     </td>
                     <td className="px-2 py-1 text-sm">
                       <div className="flex items-center gap-2">
@@ -1227,7 +1369,8 @@ const Purchase = () => {
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1277,6 +1420,17 @@ const Purchase = () => {
                 <Download className="h-4 w-4 mr-1" />
                 Save PDF
               </Button>
+              <SendForApprovalButton
+                size="sm"
+                buildPayload={() => ({
+                  request_type: 'purchase',
+                  party_name: viewingInvoice?.supplier_name || viewingInvoice?.supplierName,
+                  amount: viewingInvoice?.grand_total || viewingInvoice?.total || viewingInvoice?.amount,
+                  reference_type: 'purchases',
+                  reference_id: viewingInvoice?.id || null,
+                  message: `Purchase invoice approval.\nInvoice: ${viewingInvoice?.invoice_no || '—'}\nSupplier: ${viewingInvoice?.supplier_name || viewingInvoice?.supplierName || '—'}`,
+                })}
+              />
             </div>
 
             {/* Invoice Print View */}

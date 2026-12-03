@@ -14,8 +14,6 @@ import {
   getLabourSummary,
   uploadLabourDocument
 } from '@/utils/labourModuleHelpers';
-import { apiListOrLocal } from '@/utils/apiEntityStore';
-
 const useLabourStore = create((set, get) => ({
   labour: [],
   selectedLabour: null,
@@ -27,8 +25,12 @@ const useLabourStore = create((set, get) => ({
 
   fetchLabour: async () => {
     try {
-      set({ loading: true, error: null });
-      const data = await apiListOrLocal('labour', () => dbOperations.getAll('labour'));
+      // Spinner only on cold start — a refresh with data on screen stays silent.
+      set((s) => ({ loading: !(s.labour && s.labour.length), error: null }));
+      let data = await dbOperations.getAll('labour');
+      if (!data?.length) {
+        data = await dbOperations.getAll('labour', { forceRefresh: true });
+      }
       // Sort by created_at descending (newest first)
       const sorted = (data || []).sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
       set({ labour: sorted, loading: false });
@@ -73,6 +75,8 @@ const useLabourStore = create((set, get) => ({
       set({ loading: true, error: null });
       const newLabour = {
         name: labourData.name,
+        code: (labourData.code || '').trim() || null,
+        overtime_enabled: !!labourData.overtime_enabled,
         phone: labourData.phone || null,
         address: labourData.address || null,
         aadhaar_number: labourData.aadhaar_number || null,
@@ -104,7 +108,7 @@ const useLabourStore = create((set, get) => ({
     } catch (error) {
       console.error('Error adding labour:', error);
       set({ error: error.message, loading: false });
-      toast.error('Failed to add labour');
+      toast.error(error?.message || 'Failed to add labour');
       throw error;
     }
   },
@@ -112,8 +116,10 @@ const useLabourStore = create((set, get) => ({
   updateLabour: async (updatedLabour) => {
     try {
       set({ loading: true, error: null });
-      await dbOperations.update('labour', updatedLabour.id, {
+      const saved = await dbOperations.update('labour', updatedLabour.id, {
         name: updatedLabour.name,
+        code: (updatedLabour.code || '').trim() || null,
+        overtime_enabled: !!updatedLabour.overtime_enabled,
         phone: updatedLabour.phone,
         address: updatedLabour.address,
         aadhaar_number: updatedLabour.aadhaar_number || null,
@@ -129,11 +135,23 @@ const useLabourStore = create((set, get) => ({
         labour: state.labour.map((l) => (l.id === updatedLabour.id ? { ...l, ...updatedLabour } : l)),
         loading: false,
       }));
+      const relinked = Number(saved?.relinked_attendance || 0);
+      if (relinked > 0) {
+        toast.success(`Emp Code linked — ${relinked} machine attendance days moved to this employee`);
+        try {
+          await dbOperations.refreshFromApi('labour_attendance');
+        } catch {
+          /* ignore */
+        }
+      }
       toast.success('Employee updated successfully');
     } catch (error) {
       console.error('Error updating labour:', error);
       set({ error: error.message, loading: false });
-      toast.error('Failed to update labour');
+      // Emp Code conflict is handled by the caller (merge prompt) — no toast here.
+      if (!/Emp Code .* already assigned to/i.test(error?.message || '')) {
+        toast.error(error?.message || 'Failed to update labour');
+      }
       throw error;
     }
   },

@@ -10,8 +10,19 @@ export function listEntities(resource, params = {}) {
   if (params.status) qs.set('status', params.status);
   if (params.skip != null) qs.set('skip', String(params.skip));
   if (params.limit != null) qs.set('limit', String(params.limit));
+  if (params.fields) qs.set('fields', params.fields);
   const q = qs.toString();
   return apiRequest(`/resources/${resource}${q ? `?${q}` : ''}`);
+}
+
+/** Batch hydrate multiple resources in one round-trip */
+export function hydrateEntities(body) {
+  return apiRequest('/sync/hydrate', { method: 'POST', body });
+}
+
+export function getDashboardSummary({ from, to }) {
+  const qs = new URLSearchParams({ from, to });
+  return apiRequest(`/dashboard/summary?${qs.toString()}`);
 }
 
 export function getEntity(resource, id) {

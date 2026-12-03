@@ -13,6 +13,33 @@ class LoginRequest(BaseModel):
     password: str = Field(..., min_length=1)
 
 
+class CreateManagedUserRequest(BaseModel):
+    """User Management → create employee/manager (server bcrypt)."""
+
+    email: str = Field(..., min_length=3)
+    password: str = Field(..., min_length=4)
+    name: str = Field(..., min_length=1)
+    username: Optional[str] = None
+    role: str = "Employee"
+    roleId: Optional[str] = None
+    status: str = "active"
+    permissions: Optional[Any] = None
+    id: Optional[str] = None
+    branch_id: Optional[str] = None
+
+
+class UpdateManagedUserRequest(BaseModel):
+    name: Optional[str] = None
+    email: Optional[str] = None
+    username: Optional[str] = None
+    role: Optional[str] = None
+    roleId: Optional[str] = None
+    status: Optional[str] = None
+    permissions: Optional[Any] = None
+    password: Optional[str] = Field(default=None, min_length=4)
+    branch_id: Optional[str] = None
+
+
 class UserOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -21,6 +48,15 @@ class UserOut(BaseModel):
     name: Optional[str] = None
     role: str
     status: str
+    username: Optional[str] = None
+    preferences: Optional[dict] = None
+
+
+class UpdateMyPreferencesRequest(BaseModel):
+    """Self-service merge into crm_users.preferences (Developer Mode, etc.)."""
+
+    developerModeUnlocked: Optional[bool] = None
+    developerMode: Optional[bool] = None
 
 
 class ProfileOut(BaseModel):
@@ -30,7 +66,9 @@ class ProfileOut(BaseModel):
     user_id: Optional[str] = None
     name: Optional[str] = None
     email: Optional[str] = None
+    username: Optional[str] = None
     role: str
+    roleId: Optional[str] = None
     permissions: Optional[Any] = None
     status: str
 
@@ -62,6 +100,7 @@ class CustomerBase(BaseModel):
     vehicles: Optional[Any] = None
     documents: Optional[Any] = None
     notes: Optional[str] = None
+    source: Optional[str] = None
 
 
 class CustomerCreate(CustomerBase):
@@ -88,6 +127,7 @@ class CustomerUpdate(BaseModel):
     vehicles: Optional[Any] = None
     documents: Optional[Any] = None
     notes: Optional[str] = None
+    source: Optional[str] = None
     updated_at: Optional[datetime] = None
 
 

@@ -1,3 +1,4 @@
+import './utils/disableLegacyCDriveSync.js'
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App.jsx'
@@ -5,18 +6,22 @@ import './index.css'
 import { BrowserRouter, HashRouter } from 'react-router-dom'
 import { ThemeProvider } from './hooks/ThemeProvider.jsx'
 import ErrorOverlay from './components/ErrorOverlay'
+import { LEGACY_C_DRIVE_SYNC_ENABLED } from './utils/disableLegacyCDriveSync.js'
 import { initializePermissionSystem } from './utils/permissionHelpers'
 import './utils/globalErrorHandler'
 import './utils/errorLogger'
+import './utils/captureErrorPopups'
+import './utils/headCacheManager' // Head cache — single frontend data orchestrator
 
 const isElectron = typeof window !== 'undefined' && !!window.electron?.isElectron;
 const useApi =
   import.meta.env.VITE_USE_API === 'true' ||
-  (import.meta.env.VITE_USE_API !== 'false' && !isElectron);
+  (import.meta.env.VITE_USE_API !== 'false');
 
-// Desktop-only bootstraps (skipped in web API mode)
-if (!useApi) {
+if (isElectron) {
   import('./utils/adminSetup').catch(() => {});
+}
+if (isElectron && LEGACY_C_DRIVE_SYNC_ENABLED) {
   import('./utils/pathConfig')
     .then((m) => m.initPathConfig?.().catch(console.error))
     .catch(() => {});
@@ -26,11 +31,9 @@ if (!useApi) {
 initializePermissionSystem().catch(console.error);
 
 if (useApi) {
-  console.log('🚀 Malwa CRM — Web API mode (Option B)');
-  console.log('🌐 Backend:', import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/api');
+  console.log('🚀 Malwa CRM — Web API mode');
 } else {
-  console.log('🚀 Malwa CRM v2.0.0 - Desktop / local mode');
-  console.log('📁 Database Location: C:/malwa-crm/Data_base/');
+  console.log('🚀 Malwa CRM — Desktop / local mode');
 }
 
 window.addEventListener('error', (e) => {

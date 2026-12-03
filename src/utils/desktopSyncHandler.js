@@ -1,5 +1,6 @@
 import { toast } from 'sonner';
 import unifiedSyncManager from '@/utils/unifiedSyncManager';
+import { LEGACY_C_DRIVE_SYNC_ENABLED } from '@/utils/disableLegacyCDriveSync';
 
 /**
  * Desktop Sync Handler - Manages data synchronization for Electron app
@@ -185,7 +186,7 @@ class DesktopSyncHandler {
 export const desktopSyncHandler = new DesktopSyncHandler();
 
 // Auto-initialize in Electron environment
-if (typeof window !== 'undefined' && window.electron) {
+if (LEGACY_C_DRIVE_SYNC_ENABLED && typeof window !== 'undefined' && window.electron) {
   // Initialize after DOM is ready
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {

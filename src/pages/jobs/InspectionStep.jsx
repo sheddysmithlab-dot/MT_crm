@@ -8,19 +8,26 @@ import ConfirmModal from "@/components/ui/ConfirmModal";
 import AutocompleteInput from "@/components/ui/AutocompleteInput";
 import ComboBox from "@/components/ui/ComboBox";
 import { PlusCircle, Trash2, Edit, Save, X, ListChecks } from "lucide-react";
+import SendForApprovalButton from "@/components/approvals/SendForApprovalButton";
 import JobSearchBar from "@/components/jobs/JobSearchBar";
 import JobReportList from "@/components/jobs/JobReportList";
 import InspectionWizardModal from "@/components/jobs/InspectionWizardModal";
-import AssignedManagerLine, { AssignedManagerTableRow } from "@/components/jobs/AssignedManagerLine";
+import MobileInspectionFlow from "@/pages/jobs/MobileInspectionFlow";
+import AssignedManagerLine from "@/components/jobs/AssignedManagerLine";
 import { useAuthStore } from '@/store/authManagementStore';
 import useCustomerStore from '@/store/customerStore';
 import useCompanyStore from '@/store/companyStore';
 import { dbOperations } from "@/lib/db";
 import useMultiplierStore from "@/store/multiplierStore";
 import { toast } from "sonner";
-import { broadcastDataChange, SYNC_TYPES } from '@/utils/dataSync';
+import { broadcastDataChange, SYNC_TYPES, DATA_SYNC_EVENT } from '@/utils/dataSync';
 import useDeleteHistoryStore from '@/store/deleteHistoryStore';
 import { getAssignedManagerFields, normalizeAssignedManager } from "@/utils/jobAssignment";
+import headCache, { JOB_FLOW_NAV_STATE } from "@/utils/headCacheManager";
+import { ensureJobUid, getJobUid, withJobUid } from "@/utils/jobUid";
+import DevJobUidChip from "@/components/DevJobUidChip";
+
+const ASSIGN_PERSON_REQUIRED = 'Assign Person to Inspection is required';
 
 const InspectionStep = ({ registerOnNext }) => {
   const { user } = useAuthStore();
@@ -46,15 +53,36 @@ const InspectionStep = ({ registerOnNext }) => {
   const [records, setRecords] = useState([]);
   const [filteredRecords, setFilteredRecords] = useState([]);
   const [currentRecordId, setCurrentRecordId] = useState(null);
+  const [jobUid, setJobUid] = useState(() => {
+    try {
+      return getJobUid(JSON.parse(localStorage.getItem('jobsContext') || '{}')) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [customerId, setCustomerId] = useState(null);
   const [showStatusModal, setShowStatusModal] = useState(false);
   const [deleteConfirmId, setDeleteConfirmId] = useState(null);
   const [assignedPerson, setAssignedPerson] = useState(null);
   const [teamMembers, setTeamMembers] = useState([]);
-  // Quick-setup wizard opens automatically when a fresh inspection page loads.
-  const [showWizard, setShowWizard] = useState(true);
+  // Quick-setup wizard — manual only (button). Auto-open disabled.
+  const [showWizard, setShowWizard] = useState(false);
 
   const { getCategoryMultiplier } = useMultiplierStore();
   const { companyDetails } = useCompanyStore();
+
+  /** Map inspection line items into the draft shape Estimate/JobSheet expect (incl. qty). */
+  const buildEstimateItems = (sourceItems) =>
+    (Array.isArray(sourceItems) ? sourceItems : []).map((it) => ({
+      item: it.item || it.name || '',
+      category: (it.category || '').trim(),
+      condition: it.condition || 'OK',
+      cost: parseFloat(it.cost) || 0,
+      qty: Math.max(1, parseFloat(it.qty) || 1),
+      multiplier: parseFloat(it.multiplier ?? getCategoryMultiplier((it.category || '').trim())) || 1,
+      workOrder: it.workOrder || '',
+      assignedTo: it.assignedTo || '',
+    }));
 
   // Load team members from company store
   useEffect(() => {
@@ -183,6 +211,48 @@ const InspectionStep = ({ registerOnNext }) => {
     loadRecords();
   }, []);
 
+  // Prefill from lead Estimation → Inspection (jobsContext) + carry job_uid
+  useEffect(() => {
+    try {
+      const ctxRaw = localStorage.getItem('jobsContext');
+      if (!ctxRaw) return;
+      const ctx = JSON.parse(ctxRaw);
+      const existingUid = getJobUid(ctx);
+      if (existingUid) setJobUid(existingUid);
+      if (ctx.customer_id || ctx.customerId) {
+        setCustomerId(ctx.customer_id || ctx.customerId);
+      }
+      if (!ctx?.fromLeadId && !ctx?.leadPrefill) return;
+      if (!ctx.partyName && !ctx.contactNo && !ctx.vehicleNo && !ctx.phone) return;
+      setDetails((d) => {
+        if (d.ownerName || d.contactNo || d.vehicleNo) return d;
+        return {
+          ...d,
+          vehicleNo: ctx.vehicleNo || d.vehicleNo || '',
+          ownerName: ctx.partyName || d.ownerName || '',
+          contactNo: String(ctx.contactNo || ctx.phone || d.contactNo || '').replace(/\D/g, '').slice(0, 10),
+          address: ctx.address || d.address || '',
+          gstNumber: ctx.gstNumber || d.gstNumber || '',
+          inspectionDate: ctx.date || d.inspectionDate || new Date().toISOString().split('T')[0],
+        };
+      });
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  // When background MySQL refresh finishes, reload list from local cache
+  useEffect(() => {
+    const onSync = (e) => {
+      const entity = e?.detail?.entity;
+      if (entity === 'inspections' || entity === 'inspection') {
+        loadRecords();
+      }
+    };
+    window.addEventListener(DATA_SYNC_EVENT, onSync);
+    return () => window.removeEventListener(DATA_SYNC_EVENT, onSync);
+  }, []);
+
   const loadRecords = async () => {
     try {
       const data = await dbOperations.getAll('inspections');
@@ -203,7 +273,7 @@ const InspectionStep = ({ registerOnNext }) => {
   // Save inspections to backend JSON file
   const saveInspectionsToBackend = async () => {
     try {
-      if (!window.electron?.fs?.writeFile) {
+      if (!(window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         console.log('⚠️ Electron not available - skipping backend save');
         return;
       }
@@ -223,14 +293,16 @@ const InspectionStep = ({ registerOnNext }) => {
     let filtered = [...records];
 
     if (filters.vehicleNo) {
+      const q = filters.vehicleNo.toLowerCase();
       filtered = filtered.filter(r =>
-        r.vehicle_no && r.vehicle_no.toLowerCase().includes(filters.vehicleNo.toLowerCase())
+        String(r.vehicle_no || r.vehicleNo || r.vehicleNumber || '').toLowerCase().includes(q)
       );
     }
 
     if (filters.partyName) {
+      const q = filters.partyName.toLowerCase();
       filtered = filtered.filter(r =>
-        r.party_name && r.party_name.toLowerCase().includes(filters.partyName.toLowerCase())
+        String(r.party_name || r.partyName || r.ownerName || '').toLowerCase().includes(q)
       );
     }
 
@@ -278,19 +350,25 @@ const InspectionStep = ({ registerOnNext }) => {
       toast.error('Vehicle No and Owner Name are required');
       return;
     }
+    if (!assignedPerson) {
+      toast.error(ASSIGN_PERSON_REQUIRED);
+      return null;
+    }
     const workingItems = Array.isArray(itemsOverride) ? itemsOverride : (Array.isArray(items) ? items : []);
     // Normalize items with computed totals for a single save
     const normalizedItems = workingItems.map((it) => {
       const cat = (it.category || '').trim();
       const mult = parseFloat(it.multiplier ?? getCategoryMultiplier(cat)) || 1;
       const cost = parseFloat(it.cost) || 0;
-      const total = parseFloat((cost * mult).toFixed(2));
+      const qty = Math.max(1, parseFloat(it.qty) || 1);
+      const total = parseFloat((cost * qty * mult).toFixed(2));
       return {
         name: it.item ?? it.name ?? '',
         item: it.item ?? it.name ?? '',
         category: cat,
         condition: it.condition,
         cost,
+        qty,
         multiplier: mult,
         total,
         workOrder: it.workOrder || '',
@@ -302,7 +380,10 @@ const InspectionStep = ({ registerOnNext }) => {
     const totalAmount = normalizedItems.reduce((sum, item) => sum + (item.total || 0), 0);
     const assignedManagerFields = getAssignedManagerFields(assignedPerson);
 
-    const payload = {
+    const visitUid = ensureJobUid({ job_uid: jobUid });
+    if (visitUid !== jobUid) setJobUid(visitUid);
+
+    const payload = withJobUid({
       vehicle_no: details.vehicleNo,
       party_name: details.ownerName,
       phone: details.contactNo || '',
@@ -314,110 +395,88 @@ const InspectionStep = ({ registerOnNext }) => {
       items: normalizedItems,
       total: totalAmount,
       total_amount: totalAmount,
+      ...(customerId ? { customer_id: customerId, customerId } : {}),
       ...assignedManagerFields,
       user_id: user?.id,
-    };
+    }, visitUid);
 
     try {
-      localStorage.setItem('jobsContext', JSON.stringify(buildJobsContext()));
+      headCache.setJobsContext(buildJobsContext(visitUid));
+      // Every Save (not only Next) must push Qty-bearing items into the Estimate draft
+      headCache.setInspectionItems(buildEstimateItems(normalizedItems));
 
+      let saved;
       if (currentRecordId) {
-        await dbOperations.update('inspections', currentRecordId, payload);
-        toast.success('Inspection updated successfully');
+        saved = await headCache.softWrite(
+          'inspections',
+          { ...payload, id: currentRecordId },
+          { isUpdate: true }
+        );
+        toast.success('Inspection saved');
       } else {
-        const rec = await dbOperations.insert('inspections', payload);
-        setCurrentRecordId(rec.id);
-        toast.success('Inspection saved successfully');
+        saved = await headCache.softWrite('inspections', payload, { isUpdate: false });
+        setCurrentRecordId(saved.id);
+        toast.success('Inspection saved');
       }
 
-      // Save to backend JSON file
       await saveInspectionsToBackend();
 
-      // Create/Update customer in Customer module
+      // Customer upsert in background — never block Next
       if (details.contactNo && details.contactNo.length === 10) {
-        const existing = await dbOperations.getByIndex('customers', 'phone', details.contactNo);
-        
-        if (existing && existing.length > 0) {
-          // Update existing customer with new details while preserving existing data
-          const c = existing[0];
-          const updatedCustomerData = {
-            name: details.ownerName,
-            phone: details.contactNo,
-            address: details.address || c.address || '',
-            gstin: details.gstNumber || c.gstin || '',
-            company: c.company || '',
-            type: c.type || 'customer',
-            credit_limit: c.credit_limit || 0,
-            credit_days: c.credit_days || 30,
-            opening_balance: c.opening_balance || 0,
-            vehicles: c.vehicles || [],
-            created_at: c.created_at || new Date().toISOString(),
-            updated_at: new Date().toISOString()
-          };
-          
-          // Add vehicle number if not already in the list
-          if (details.vehicleNo && details.vehicleNo.trim()) {
-            const vehicleExists = (updatedCustomerData.vehicles || []).some(
-              v => v.toUpperCase() === details.vehicleNo.toUpperCase()
-            );
-            if (!vehicleExists) {
-              updatedCustomerData.vehicles = [...(updatedCustomerData.vehicles || []), details.vehicleNo.trim()];
-            }
-          }
-          
-          await dbOperations.update('customers', c.id, updatedCustomerData);
-          console.log('✅ Customer updated:', updatedCustomerData);
-          toast.success('Customer details updated');
-        } else {
-          // Create new customer with complete data
-          const newCustomerData = {
-            name: details.ownerName,
-            phone: details.contactNo,
-            address: details.address || '',
-            gstin: details.gstNumber || '',
-            company: '',
-            type: 'customer',
-            credit_limit: 0,
-            credit_days: 30,
-            opening_balance: 0,
-            vehicles: details.vehicleNo && details.vehicleNo.trim() ? [details.vehicleNo.trim()] : [],
-            created_at: new Date().toISOString(),
-            updated_at: new Date().toISOString()
-          };
-          
-          await dbOperations.insert('customers', newCustomerData);
-          console.log('✅ New customer created:', newCustomerData);
-          toast.success('New customer added');
-        }
-        
-        // Refresh customer store and broadcast change
-        try {
-          await fetchCustomers();
-          broadcastDataChange(SYNC_TYPES.CUSTOMER, { action: 'save', phone: details.contactNo });
-          console.log('✅ Customer store refreshed and change broadcasted');
-        } catch (err) {
-          console.error('Failed to refresh customer store:', err);
-        }
-        
-        // Save customers to backend
-        if (window.electron?.fs?.writeFile) {
+        (async () => {
           try {
-            const allCustomers = await dbOperations.getAll('customers');
-            await window.electron.fs.writeFile(
-              'C:/malwa-crm/Data_base/customer/Details.json',
-              JSON.stringify(allCustomers, null, 2)
-            );
-            console.log('✅ Customers saved to backend file');
+            const existing = await dbOperations.getByIndex('customers', 'phone', details.contactNo);
+            if (existing && existing.length > 0) {
+              const c = existing[0];
+              const updatedCustomerData = {
+                ...c,
+                id: c.id,
+                name: details.ownerName,
+                phone: details.contactNo,
+                address: details.address || c.address || '',
+                gstin: details.gstNumber || c.gstin || '',
+                type: c.type || 'customer',
+              };
+              if (details.vehicleNo && details.vehicleNo.trim()) {
+                const vehicles = Array.isArray(c.vehicles) ? [...c.vehicles] : [];
+                if (!vehicles.some((v) => String(v).toUpperCase() === details.vehicleNo.toUpperCase())) {
+                  vehicles.push(details.vehicleNo.trim());
+                }
+                updatedCustomerData.vehicles = vehicles;
+              }
+              await headCache.softWrite('customers', updatedCustomerData, { isUpdate: true });
+            } else {
+              await headCache.softWrite('customers', {
+                name: details.ownerName,
+                phone: details.contactNo,
+                address: details.address || '',
+                gstin: details.gstNumber || '',
+                company: '',
+                type: 'customer',
+                credit_limit: 0,
+                credit_days: 30,
+                opening_balance: 0,
+                vehicles:
+                  details.vehicleNo && details.vehicleNo.trim()
+                    ? [details.vehicleNo.trim()]
+                    : [],
+              });
+            }
+            await fetchCustomers().catch(() => {});
+            broadcastDataChange(SYNC_TYPES.CUSTOMER, { action: 'save', phone: details.contactNo });
           } catch (err) {
-            console.error('❌ Failed to save customers to backend:', err);
+            console.warn('Customer sync (bg) failed:', err);
           }
-        }
+        })();
       }
 
-      await loadRecords();
+      await loadRecords().catch(() => {});
+      return saved;
     } catch (e) {
       console.error(e);
-      toast.error('Failed to save inspection');
+      headCache.setJobsContext(buildJobsContext());
+      toast.error('Inspection draft kept — you can still press Next');
+      return null;
     }
   };
 
@@ -445,6 +504,7 @@ const InspectionStep = ({ registerOnNext }) => {
         item: '',
         category: '',
         cost: 0,
+        qty: 1,
         multiplier: 1,
         workOrder: '',
         assignedTo: '',
@@ -454,20 +514,27 @@ const InspectionStep = ({ registerOnNext }) => {
 
   const calculateTotal = (item) => {
     const cost = parseFloat(item?.cost) || 0;
+    const qty = Math.max(1, parseFloat(item?.qty) || 1);
     const mult = parseFloat(item?.multiplier ?? getCategoryMultiplier(item?.category?.trim() || '')) || 1;
-    return (cost * mult).toFixed(2);
+    return (cost * qty * mult).toFixed(2);
   };
 
-  const buildJobsContext = () => ({
-    vehicleNo: details.vehicleNo,
-    partyName: details.ownerName,
-    contactNo: details.contactNo || '',
-    address: details.address || '',
-    gstNumber: details.gstNumber || '',
-    wheeler: details.wheeler || '',
-    date: details.inspectionDate,
-    assignedManager: normalizeAssignedManager(assignedPerson),
-  });
+  const buildJobsContext = (uidOverride) => {
+    const uid = ensureJobUid({ job_uid: uidOverride || jobUid });
+    return {
+      vehicleNo: details.vehicleNo,
+      partyName: details.ownerName,
+      contactNo: details.contactNo || '',
+      address: details.address || '',
+      gstNumber: details.gstNumber || '',
+      wheeler: details.wheeler || '',
+      date: details.inspectionDate,
+      assignedManager: normalizeAssignedManager(assignedPerson),
+      job_uid: uid,
+      jobUid: uid,
+      ...(customerId ? { customer_id: customerId, customerId } : {}),
+    };
+  };
 
   // Always points at the latest builder so the unmount handoff never writes a
   // stale/empty context (which previously blanked party details downstream).
@@ -476,14 +543,17 @@ const InspectionStep = ({ registerOnNext }) => {
 
   const handleEditRecord = (record) => {
     const recordAssignedManager = normalizeAssignedManager(record);
+    const uid = ensureJobUid(record);
+    setJobUid(uid);
     setCurrentRecordId(record.id);
+    setCustomerId(record.customer_id || record.customerId || null);
     setDetails({
       vehicleNo: record.vehicle_no,
       ownerName: record.party_name,
       contactNo: record.phone || '',
       inspectionDate: record.date,
       address: record.address || '',
-      gstNumber: record.gst_number || '',
+      gstNumber: record.gst_number || record.gstin || '',
       wheeler: record.wheeler || '',
       status: record.status,
     });
@@ -492,21 +562,28 @@ const InspectionStep = ({ registerOnNext }) => {
       category: it.category ?? '',
       condition: it.condition ?? 'OK',
       cost: it.cost ?? 0,
+      qty: it.qty ?? 1,
       multiplier: it.multiplier ?? getCategoryMultiplier((it.category ?? '').trim()) ?? 1,
       workOrder: it.workOrder ?? '',
       assignedTo: it.assignedTo ?? '',
     }));
     setItems(uiItems);
+    headCache.setInspectionItems(buildEstimateItems(uiItems));
     setAssignedPerson(recordAssignedManager);
     localStorage.setItem('jobsContext', JSON.stringify({
       vehicleNo: record.vehicle_no,
       partyName: record.party_name,
       contactNo: record.phone || '',
       address: record.address || '',
-      gstNumber: record.gst_number || '',
+      gstNumber: record.gst_number || record.gstin || '',
       wheeler: record.wheeler || '',
       date: record.date,
       assignedManager: recordAssignedManager,
+      job_uid: uid,
+      jobUid: uid,
+      ...(record.customer_id || record.customerId
+        ? { customer_id: record.customer_id || record.customerId }
+        : {}),
     }));
     window.scrollTo({ top: 0, behavior: 'smooth' });
     toast.info('Record loaded for editing');
@@ -572,6 +649,8 @@ const InspectionStep = ({ registerOnNext }) => {
   // Auto-fill the inspection form from the quick-setup wizard
   const handleWizardFinish = ({ details: wizDetails, items: wizItems, assignedPerson: wizAssigned }) => {
     setCurrentRecordId(null);
+    const visitUid = ensureJobUid({ job_uid: jobUid });
+    setJobUid(visitUid);
     setDetails((prev) => ({
       ...prev,
       vehicleNo: wizDetails.vehicleNo || prev.vehicleNo,
@@ -599,6 +678,8 @@ const InspectionStep = ({ registerOnNext }) => {
         wheeler: wizDetails.wheeler || '',
         date: wizDetails.inspectionDate || '',
         assignedManager: normalizeAssignedManager(wizAssigned),
+        job_uid: visitUid,
+        jobUid: visitUid,
       }));
     } catch {}
     setShowWizard(false);
@@ -614,74 +695,113 @@ const InspectionStep = ({ registerOnNext }) => {
       toast.error('Add at least one inspection item before proceeding to Estimate');
       return;
     }
+    if (!assignedPerson) {
+      toast.error(ASSIGN_PERSON_REQUIRED);
+      return;
+    }
     
-    // Save the inspection first to ensure customer data is saved
     await saveDetails();
-    
-    // Normalize items for localStorage in the shape Estimate expects
-    const estimateItems = items.map((it) => ({
-      item: it.item || it.name || '',
-      category: (it.category || '').trim(),
-      condition: it.condition || 'OK',
-      cost: parseFloat(it.cost) || 0,
-      multiplier: parseFloat(it.multiplier ?? getCategoryMultiplier((it.category || '').trim())) || 1,
-      workOrder: it.workOrder || '',
-      assignedTo: it.assignedTo || '',
-    }));
-    
-    // Persist meta so downstream job steps can prefill header/details
+
+    headCache.setJobsContext(buildJobsContext());
     try {
-      localStorage.setItem('jobsContext', JSON.stringify(buildJobsContext()));
+      localStorage.removeItem('estimateContext');
+      localStorage.removeItem('estimateAdvancePayment');
+      localStorage.removeItem('estimateDiscount');
+      localStorage.removeItem('estimateRoundOff');
     } catch {}
-
-    // Clear old estimate context so new estimate starts with default values
-    localStorage.removeItem('estimateContext');
-    localStorage.removeItem('estimateAdvancePayment');
-    localStorage.removeItem('estimateDiscount');
-    localStorage.removeItem('estimateRoundOff');
-
-    localStorage.setItem('inspectionItems', JSON.stringify(estimateItems));
-    navigate('/jobs?step=estimate');
+    // saveDetails already setInspectionItems; refresh from latest state for safety
+    headCache.setInspectionItems(buildEstimateItems(items));
+    headCache.markJobFlowResume();
+    navigate('/jobs?step=estimate', { state: JOB_FLOW_NAV_STATE });
   };
 
-  // Register auto-save for global Next navigation
+  // Register auto-save for global Next — never hang the step change
   useEffect(() => {
-    if (typeof registerOnNext === 'function') {
-      registerOnNext(async () => {
-        // Persist inspection details and prepare estimate items without navigating
-        await saveDetails();
-        const estimateItems = items.map((it) => ({
-          item: it.item || it.name || '',
-          category: (it.category || '').trim(),
-          condition: it.condition || 'OK',
-          cost: parseFloat(it.cost) || 0,
-          multiplier: parseFloat(it.multiplier ?? getCategoryMultiplier((it.category || '').trim())) || 1,
-          workOrder: it.workOrder || '',
-          assignedTo: it.assignedTo || '',
-        }));
-        try {
-          localStorage.setItem('jobsContext', JSON.stringify(buildJobsContext()));
-        } catch {}
-        localStorage.setItem('inspectionItems', JSON.stringify(estimateItems));
-      });
-    }
+    if (typeof registerOnNext !== 'function') return;
+    registerOnNext(async () => {
+      if (!details.vehicleNo || !details.ownerName) {
+        toast.error('Vehicle No and Owner Name are required before proceeding');
+        const err = new Error('Vehicle No and Owner Name are required');
+        err.code = 'STEP_VALIDATION';
+        throw err;
+      }
+      if (!items.length) {
+        toast.error('Add at least one inspection item');
+        const err = new Error('Add at least one inspection item');
+        err.code = 'STEP_VALIDATION';
+        throw err;
+      }
+      if (!assignedPerson) {
+        toast.error(ASSIGN_PERSON_REQUIRED);
+        const err = new Error(ASSIGN_PERSON_REQUIRED);
+        err.code = 'STEP_VALIDATION';
+        throw err;
+      }
+      await saveDetails();
+      headCache.setJobsContext(buildJobsContext());
+      headCache.setInspectionItems(buildEstimateItems(items));
+      headCache.markJobFlowResume();
+    });
   }, [registerOnNext, items, details.vehicleNo, details.ownerName, details.contactNo, details.address, details.gstNumber, details.wheeler, details.inspectionDate, assignedPerson]);
 
   // On unmount, persist only the header context (party/vehicle/manager) so the
   // next step inherits it. Empty deps + a ref means this fires exactly once on
   // real unmount with the LATEST values — no stale/empty writes mid-edit.
-  // Inspection ITEMS are intentionally NOT carried here; they propagate only
-  // when the user explicitly clicks "Next".
+  // Inspection ITEMS (with qty) are pushed on Save / Next / edit-load via setInspectionItems.
   useEffect(() => {
     return () => {
       try {
-        localStorage.setItem('jobsContext', JSON.stringify(buildJobsContextRef.current()));
+        const ctx = buildJobsContextRef.current();
+        // An untouched (blank) form must not wipe the party/vehicle/date of the job in progress
+        if (!ctx.vehicleNo && !ctx.partyName) return;
+        const current = JSON.parse(localStorage.getItem('jobsContext') || '{}') || {};
+        const sameVehicle =
+          String(current.vehicleNo || '').trim().toLowerCase() === String(ctx.vehicleNo || '').trim().toLowerCase();
+        localStorage.setItem('jobsContext', JSON.stringify(sameVehicle ? { ...current, ...ctx } : ctx));
       } catch {}
     };
   }, []);
 
   return (
     <div className="space-y-4">
+      <DevJobUidChip jobUid={jobUid} recordId={currentRecordId} label="insp" />
+      {/* ── Mobile step wizard (phone only) ── */}
+      <MobileInspectionFlow
+        details={details}
+        setDetails={setDetails}
+        handleDetailChange={handleDetailChange}
+        items={items}
+        setItems={setItems}
+        assignedPerson={assignedPerson}
+        setAssignedPerson={setAssignedPerson}
+        customers={customers}
+        teamMembers={teamMembers}
+        inventoryItems={inventoryItems}
+        getCategoryMultiplier={getCategoryMultiplier}
+        onSave={async () => {
+          if (!details.vehicleNo || !details.ownerName) {
+            toast.error('Vehicle No and Owner Name are required');
+            return null;
+          }
+          if (!items.length) {
+            toast.error('Add at least one inspection item');
+            return null;
+          }
+          if (!assignedPerson) {
+            toast.error(ASSIGN_PERSON_REQUIRED);
+            return null;
+          }
+          const saved = await saveDetails();
+          headCache.setJobsContext(buildJobsContext());
+          headCache.setInspectionItems(buildEstimateItems(items));
+          headCache.markJobFlowResume();
+          return saved;
+        }}
+        onNewRecord={handleNewRecord}
+      />
+
+      {/* ── Desktop form ── */}
+      <div className="hidden md:block space-y-4">
       <div className="flex justify-between items-center">
         <h3 className="text-xl font-bold">Vehicle Inspection</h3>
         <div className="flex gap-2">
@@ -697,7 +817,7 @@ const InspectionStep = ({ registerOnNext }) => {
       </div>
 
       <Card>
-        <div className="grid grid-cols-4 gap-x-4 gap-y-2 text-sm items-end">
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-x-4 gap-y-3 md:gap-y-2 text-sm items-stretch md:items-end">
           <div>
             <label className="font-medium text-sm">Vehicle No:</label>
             <input
@@ -705,7 +825,7 @@ const InspectionStep = ({ registerOnNext }) => {
               name="vehicleNo"
               value={details.vehicleNo}
               onChange={handleDetailChange}
-              className="w-full mt-1 p-2 text-sm border rounded dark:bg-gray-700 dark:border-gray-600 dark:text-white"
+              className="w-full mt-1 p-3 md:p-2 text-base md:text-sm min-h-[48px] md:min-h-0 border rounded-xl md:rounded dark:bg-gray-700 dark:border-gray-600 dark:text-white"
             />
           </div>
           <div>
@@ -714,7 +834,7 @@ const InspectionStep = ({ registerOnNext }) => {
               name="wheeler"
               value={details.wheeler || ''}
               onChange={handleDetailChange}
-              className="w-full mt-1 p-2 text-sm border rounded dark:bg-gray-700 dark:border-gray-600 dark:text-white"
+              className="w-full mt-1 p-3 md:p-2 text-base md:text-sm min-h-[48px] md:min-h-0 border rounded-xl md:rounded dark:bg-gray-700 dark:border-gray-600 dark:text-white"
             >
               <option value="">Select Wheeler</option>
               <option value="4 wheel">4 Wheel</option>
@@ -734,12 +854,13 @@ const InspectionStep = ({ registerOnNext }) => {
               onChange={(value) => setDetails({ ...details, ownerName: value })}
               onSelect={(customer) => {
                 if (customer) {
+                  setCustomerId(customer.id || null);
                   setDetails({
                     ...details,
                     ownerName: customer.name,
                     contactNo: customer.phone || '',
                     address: customer.address || '',
-                    gstNumber: customer.gst_number || ''
+                    gstNumber: customer.gstin || customer.gst_number || '',
                   });
                 }
               }}
@@ -756,25 +877,28 @@ const InspectionStep = ({ registerOnNext }) => {
               name="contactNo"
               value={details.contactNo}
               onChange={handleDetailChange}
-              className="w-full mt-1 p-2 text-sm border rounded dark:bg-gray-700 dark:border-gray-600 dark:text-white"
+              className="w-full mt-1 p-3 md:p-2 text-base md:text-sm min-h-[48px] md:min-h-0 border rounded-xl md:rounded dark:bg-gray-700 dark:border-gray-600 dark:text-white"
               placeholder="10 digit mobile number"
               maxLength="10"
             />
           </div>
-          <div className="col-span-2">
+          <div className="col-span-1 md:col-span-2">
             <label className="font-medium text-sm">Address:</label>
             <input
               type="text"
               name="address"
               value={details.address}
               onChange={handleDetailChange}
-              className="w-full mt-1 p-2 text-sm border rounded dark:bg-gray-700 dark:border-gray-600 dark:text-white"
+              className="w-full mt-1 p-3 md:p-2 text-base md:text-sm min-h-[48px] md:min-h-0 border rounded-xl md:rounded dark:bg-gray-700 dark:border-gray-600 dark:text-white"
             />
           </div>
 
-          <div className="col-span-2">
-            <label className="font-medium text-sm">Assign Person to Inspection:</label>
+          <div className="col-span-1 md:col-span-2">
+            <label className="font-medium text-sm">
+              Assign Person to Inspection: <span className="text-red-500">*</span>
+            </label>
             <select
+              required
               value={assignedPerson?.id || ''}
               onChange={(e) => {
                 const selected = teamMembers.find(m => m.id === e.target.value);
@@ -872,6 +996,7 @@ const InspectionStep = ({ registerOnNext }) => {
                               item: suggestion.name,
                               category: categoryName,
                               cost: sellingPrice.toFixed(2),
+                              qty: 1,
                               multiplier: mult
                             });
                           }
@@ -910,10 +1035,11 @@ const InspectionStep = ({ registerOnNext }) => {
                     <td className="p-2">
                       <input
                         type="number"
-                        value={it.multiplier ?? getCategoryMultiplier(it.category?.trim() || '') ?? 1}
-                        onChange={(e) => handleItemChange(index, 'multiplier', parseFloat(e.target.value) || 1)}
+                        min="1"
+                        value={it.qty ?? 1}
+                        onChange={(e) => handleItemChange(index, 'qty', Math.max(1, parseInt(e.target.value, 10) || 1))}
                         className="w-24 p-1 border rounded-lg dark:bg-gray-700 dark:border-gray-600 dark:text-white"
-                        placeholder="Multiplier"
+                        placeholder="Qty"
                       />
                     </td>
                     <td className="p-2">{calculateTotal(it)}</td>
@@ -929,14 +1055,26 @@ const InspectionStep = ({ registerOnNext }) => {
           </table>
         </div>
 
-        <div className="mt-4 flex justify-between items-center">
+        <div className="mt-4 flex flex-wrap justify-between items-center gap-2">
           <Button variant="secondary" onClick={addRow}>
             <PlusCircle className="h-4 w-4 mr-2" /> Add Item
           </Button>
 
-          <Button onClick={() => saveDetails()} className="bg-green-600 hover:bg-green-700 text-white">
-            <Save className="h-4 w-4 mr-2" /> Save Inspection
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button onClick={() => saveDetails()} className="bg-green-600 hover:bg-green-700 text-white">
+              <Save className="h-4 w-4 mr-2" /> Save Inspection
+            </Button>
+            <SendForApprovalButton
+              buildPayload={() => ({
+                request_type: 'inspection_final',
+                vehicle_no: details.vehicleNo,
+                party_name: details.ownerName,
+                reference_type: 'inspections',
+                reference_id: currentRecordId || null,
+                message: `Inspection final check approval.\nVehicle: ${details.vehicleNo || '—'}\nOwner: ${details.ownerName || '—'}\nItems: ${items.length}`,
+              })}
+            />
+          </div>
         </div>
       </Card>
 
@@ -951,6 +1089,7 @@ const InspectionStep = ({ registerOnNext }) => {
         stepName="Inspection"
         showStatus={false}
       />
+      </div>
 
       <ConfirmModal
         isOpen={!!deleteConfirmId}

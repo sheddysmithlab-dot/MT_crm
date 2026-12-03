@@ -486,7 +486,7 @@ const RateListMemoryTab = () => {
 
       {/* Table Section */}
       <Card className="border-0 shadow-xl overflow-hidden">
-        {loading ? (
+        {loading && !rateList.length ? (
           <div className="flex flex-col items-center justify-center py-8">
             <div className="relative">
               <div className="h-10 w-10 rounded-full border-2 border-blue-200 dark:border-blue-800"></div>

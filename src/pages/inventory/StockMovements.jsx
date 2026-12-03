@@ -42,7 +42,7 @@ const DocumentDetailsModal = ({ documentId, documentType, onClose }) => {
     }
   };
 
-  if (loading) {
+  if (loading && !documentData) {
     return (
       <div className="flex items-center justify-center py-4">
         <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-brand-red"></div>
@@ -543,7 +543,7 @@ const StockMovements = () => {
             Stock Movements History
           </h3>
 
-          {loading ? (
+          {loading && !movements.length ? (
             <div className="flex items-center justify-center py-4">
               <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-brand-red"></div>
               <span className="ml-3 text-gray-600 dark:text-dark-text-secondary">

@@ -12,8 +12,45 @@ import { toast } from 'sonner';
 import { getUserPermissions, saveUserPermissions, hasPermission, hasAnyPermission } from '@/utils/permissionHelpers';
 import { isGstOnlyRole } from '@/utils/roleDefinitions';
 import { isApiModeEnabled, clearAccessToken } from '@/api/client';
-import { apiLogin, apiLogout } from '@/api/auth';
+import { apiLogin, apiLogout, apiPatchMyPreferences } from '@/api/auth';
 import { startWebSyncListeners } from '@/utils/webSyncQueue';
+import {
+  applyLocalDevAuthBypass,
+  isLocalDevAuthBypassEnabled,
+} from '@/utils/localDevAuthBypass';
+
+function mergeUserPreferences(currentPrefs, partial) {
+  const base =
+    currentPrefs && typeof currentPrefs === 'object' && !Array.isArray(currentPrefs)
+      ? { ...currentPrefs }
+      : {};
+  return { ...base, ...partial };
+}
+
+function localPreferencesKey(userId) {
+  return `malwa_user_preferences_${userId}_v1`;
+}
+
+function readLocalPreferences(userId) {
+  if (!userId) return {};
+  try {
+    const raw = localStorage.getItem(localPreferencesKey(userId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalPreferences(userId, preferences) {
+  if (!userId) return;
+  try {
+    localStorage.setItem(localPreferencesKey(userId), JSON.stringify(preferences || {}));
+  } catch {
+    /* ignore quota */
+  }
+}
 
 const useAuthManagementStore = create(
   persist(
@@ -43,16 +80,100 @@ const useAuthManagementStore = create(
   // === AUTHENTICATION ACTIONS ===
   initialize: async () => {
     const state = get();
-    
-    // If already authenticated from persisted state, no need to re-initialize
-    if (state.isAuthenticated && state.user) {
+
+    // TODO(deploy): remove localhost login bypass
+    if (isLocalDevAuthBypassEnabled()) {
+      applyLocalDevAuthBypass(set);
+      return;
+    }
+
+    // API mode: persisted "logged in" is only valid with a live token
+    if (isApiModeEnabled()) {
+      const { getAccessToken } = await import('@/api/client');
+      const token = getAccessToken();
+      if (state.isAuthenticated && state.user && token) {
+        try {
+          const { apiMe } = await import('@/api/auth');
+          const meData = await apiMe();
+          if (meData?.user?.id) {
+            const serverPrefs =
+              meData.user.preferences && typeof meData.user.preferences === 'object'
+                ? meData.user.preferences
+                : {};
+            const localPrefs = readLocalPreferences(meData.user.id);
+            const preferences = mergeUserPreferences(localPrefs, serverPrefs);
+            writeLocalPreferences(meData.user.id, preferences);
+            set({
+              user: {
+                ...state.user,
+                ...meData.user,
+                preferences,
+              },
+            });
+            try {
+              await dbOperations.put('users', {
+                id: meData.user.id,
+                email: meData.user.email,
+                username: meData.user.username,
+                name: meData.user.name,
+                role: meData.user.role,
+                status: meData.user.status || 'active',
+                preferences,
+              });
+            } catch {
+              /* ignore */
+            }
+          }
+          if (!state.currentRole && state.profile?.role) {
+            set({ currentRole: state.profile.role });
+          }
+          try {
+            startWebSyncListeners();
+            const { startBackgroundHydrate } = await import('@/utils/apiDbBridge');
+            const { getDB } = await import('@/lib/db');
+            startBackgroundHydrate(getDB);
+          } catch (hydErr) {
+            console.warn('[AUTH] session hydrate skipped', hydErr);
+          }
+          try {
+            const { startLiveSync, startLiveSyncListeners } = await import('@/utils/liveSync');
+            startLiveSyncListeners();
+            await startLiveSync({ userId: state.user?.id });
+          } catch (liveErr) {
+            console.warn('[AUTH] session live sync skipped', liveErr);
+          }
+          return;
+        } catch (e) {
+          console.warn('[AUTH] Stored session invalid — clearing', e?.message || e);
+          clearAccessToken();
+          set({
+            isAuthenticated: false,
+            user: null,
+            profile: null,
+            permissions: [],
+            permissionsInitialized: false,
+            permissionsLoading: false,
+            currentRole: null,
+          });
+          return;
+        }
+      }
+      if (state.isAuthenticated && !token) {
+        set({
+          isAuthenticated: false,
+          user: null,
+          profile: null,
+          permissions: [],
+          permissionsInitialized: false,
+          currentRole: null,
+        });
+        return;
+      }
+    } else if (state.isAuthenticated && state.user) {
       console.log('👑 Restored authentication from persistent storage:', state.user.name);
-      
-      // Load role if not already set
       if (!state.currentRole && state.profile?.role) {
         set({ currentRole: state.profile.role });
       }
-      
       return;
     }
 
@@ -100,27 +221,146 @@ const useAuthManagementStore = create(
         const gstOnly = isGstOnlyRole(profile?.role);
         if (gstOnly) profile.gstOnlyMode = true;
 
-        set({
-          isAuthenticated: true,
-          user,
-          profile,
-          authLoading: false,
-          currentRole: profile?.role || user.role || null,
-          permissionsInitialized: profile?.role === 'Super Admin' || profile?.permissions?.[0] === '*',
-          permissionsLoading: false,
-          permissions: profile?.role === 'Super Admin' || profile?.permissions?.[0] === '*' ? ['*'] : [],
-        });
+        const serverPrefs =
+          user.preferences && typeof user.preferences === 'object' ? user.preferences : {};
+        const localPrefs = readLocalPreferences(user.id);
+        const preferences = mergeUserPreferences(localPrefs, serverPrefs);
+        writeLocalPreferences(user.id, preferences);
+        user.preferences = preferences;
 
-        if (profile?.role !== 'Super Admin' && profile?.permissions?.[0] !== '*') {
+        // Mirror API user/profile into Dexie so permission loaders can find them
+        try {
+          await dbOperations.put('users', {
+            id: user.id,
+            email: user.email,
+            username: user.username || profile.username,
+            name: user.name || profile.name,
+            role: user.role || profile.role,
+            status: user.status || profile.status || 'active',
+            preferences,
+          });
+          await dbOperations.put('profiles', {
+            id: user.id,
+            user_id: user.id,
+            email: profile.email || user.email,
+            username: profile.username || user.username,
+            name: profile.name || user.name,
+            role: profile.role || user.role,
+            roleId: profile.roleId || null,
+            permissions: profile.permissions || [],
+            status: profile.status || user.status || 'active',
+          });
+        } catch (mirrorErr) {
+          console.warn('[AUTH] Dexie mirror skipped', mirrorErr);
+        }
+
+        // Resolve role module permissions immediately (Manage Permissions / role JSON)
+        let permissionCodes = [];
+        let pageAccess = null;
+        try {
+          const {
+            coercePermissionCodes,
+            getAccessForRole,
+            pageAccessFromPermissionCodes,
+          } = await import('@/utils/roleModuleAccess');
+          const access = await getAccessForRole({
+            roleId: profile?.roleId,
+            roleName: profile?.role || user.role,
+          });
+          if (profile?.role === 'Super Admin' || profile?.permissions?.[0] === '*') {
+            permissionCodes = ['*'];
+          } else if (coercePermissionCodes(profile?.permissions).length > 0) {
+            permissionCodes = coercePermissionCodes(profile.permissions);
+          } else {
+            permissionCodes = access.permissionCodes || [];
+          }
+          // Prefer pageAccess derived from this user's permission codes (exact grant)
+          pageAccess =
+            permissionCodes[0] === '*'
+              ? access.pageAccess
+              : pageAccessFromPermissionCodes(permissionCodes) || access.pageAccess;
+          if (pageAccess) {
+            try {
+              await dbOperations.put('user_page_visibility', {
+                id: 'visibility_' + user.id,
+                userId: user.id,
+                pageAccess,
+                updated_at: new Date().toISOString(),
+              });
+            } catch {
+              /* ignore */
+            }
+          }
+          if (permissionCodes.length && permissionCodes[0] !== '*') {
+            profile.permissions = permissionCodes;
+            try {
+              await dbOperations.put('profiles', {
+                ...profile,
+                id: user.id,
+                permissions: permissionCodes,
+                roleId: profile.roleId || access.role?.id || null,
+              });
+            } catch {
+              /* ignore */
+            }
+          }
+          if (!profile.roleId && access.role?.id) {
+            profile.roleId = access.role.id;
+          }
+        } catch (e) {
+          console.warn('[AUTH] role access resolve failed', e);
+          if (profile?.role === 'Super Admin' || profile?.permissions?.[0] === '*') {
+            permissionCodes = ['*'];
+          } else if (Array.isArray(profile?.permissions)) {
+            permissionCodes = profile.permissions;
+          }
           try {
-            await get().loadPermissions(user.id);
-          } catch (permErr) {
-            console.warn('[AUTH] Permission load skipped (API mode):', permErr);
-            set({ permissionsInitialized: true });
+            const { pageAccessFromPermissionCodes } = await import('@/utils/roleModuleAccess');
+            pageAccess = pageAccessFromPermissionCodes(permissionCodes);
+            if (pageAccess) {
+              await dbOperations.put('user_page_visibility', {
+                id: 'visibility_' + user.id,
+                userId: user.id,
+                pageAccess,
+                updated_at: new Date().toISOString(),
+              });
+            }
+          } catch {
+            /* ignore */
           }
         }
 
+        set({
+          isAuthenticated: true,
+          user: { ...user, role: user.role || profile.role, name: user.name || profile.name },
+          profile,
+          authLoading: false,
+          currentRole: profile?.role || user.role || null,
+          permissionsInitialized: true,
+          permissionsLoading: false,
+          permissions: permissionCodes,
+        });
+
         startWebSyncListeners();
+
+        // Background warm RAM/cache — do NOT block login UI
+        try {
+          const { startBackgroundHydrate } = await import('@/utils/apiDbBridge');
+          const { getDB } = await import('@/lib/db');
+          startBackgroundHydrate(getDB);
+        } catch (hydErr) {
+          console.warn('[AUTH] MySQL background hydrate skipped', hydErr);
+        }
+
+        // Cross-PC live invalidate channel
+        try {
+          const { startLiveSync, startLiveSyncListeners } = await import('@/utils/liveSync');
+          startLiveSyncListeners();
+          await startLiveSync({ userId: user?.id });
+        } catch (liveErr) {
+          console.warn('[AUTH] live sync skipped', liveErr);
+        }
+
         return true;
       } catch (error) {
         console.error('🚨 API Login error:', error);
@@ -148,6 +388,13 @@ const useAuthManagementStore = create(
         persistent: true
       };
       localStorage.setItem('malwa_crm_session', JSON.stringify(session));
+
+      const preferences = mergeUserPreferences(
+        readLocalPreferences(superAdmin.id),
+        superAdmin.preferences
+      );
+      writeLocalPreferences(superAdmin.id, preferences);
+      superAdmin.preferences = preferences;
       
       set({ 
         user: superAdmin, 
@@ -174,6 +421,15 @@ const useAuthManagementStore = create(
       const gstOnly = isGstOnlyRole(profile?.role);
       if (gstOnly) {
         profile.gstOnlyMode = true;
+      }
+
+      const preferences = mergeUserPreferences(
+        readLocalPreferences(user?.id),
+        user?.preferences
+      );
+      if (user?.id) {
+        writeLocalPreferences(user.id, preferences);
+        user.preferences = preferences;
       }
 
       set({
@@ -217,6 +473,12 @@ const useAuthManagementStore = create(
   },
 
   logout: async () => {
+    try {
+      const { stopLiveSync } = await import('@/utils/liveSync');
+      stopLiveSync();
+    } catch {
+      /* ignore */
+    }
     if (isApiModeEnabled()) {
       try {
         await apiLogout();
@@ -272,6 +534,78 @@ const useAuthManagementStore = create(
         console.error('Error persisting profile updates:', error);
       }
     }
+  },
+
+  /** Persist preference patch locally + optional API (Developer Mode). */
+  patchMyPreferences: async (partial) => {
+    const currentUser = get().user;
+    if (!currentUser?.id || !partial || typeof partial !== 'object') {
+      return { success: false };
+    }
+
+    const preferences = mergeUserPreferences(currentUser.preferences, partial);
+    writeLocalPreferences(currentUser.id, preferences);
+    set({ user: { ...currentUser, preferences } });
+
+    try {
+      await dbOperations.put('users', {
+        id: currentUser.id,
+        email: currentUser.email,
+        username: currentUser.username,
+        name: currentUser.name,
+        role: currentUser.role,
+        status: currentUser.status || 'active',
+        preferences,
+      });
+    } catch {
+      /* ignore */
+    }
+
+    if (isApiModeEnabled()) {
+      try {
+        const data = await apiPatchMyPreferences(partial);
+        const serverPrefs =
+          data?.user?.preferences && typeof data.user.preferences === 'object'
+            ? data.user.preferences
+            : preferences;
+        writeLocalPreferences(currentUser.id, serverPrefs);
+        set({
+          user: {
+            ...get().user,
+            ...data?.user,
+            preferences: serverPrefs,
+          },
+        });
+        return { success: true, preferences: serverPrefs };
+      } catch (error) {
+        console.warn('[AUTH] patch preferences API failed — kept local', error);
+        return { success: true, preferences, offline: true };
+      }
+    }
+
+    return { success: true, preferences };
+  },
+
+  unlockDeveloperMode: async () => {
+    // Unlock + enable together so toggle appears in ON state
+    return get().patchMyPreferences({
+      developerModeUnlocked: true,
+      developerMode: true,
+    });
+  },
+
+  setDeveloperMode: async (enabled) => {
+    if (enabled) {
+      return get().patchMyPreferences({
+        developerModeUnlocked: true,
+        developerMode: true,
+      });
+    }
+    // OFF → hide toggle + pages completely (must unlock again)
+    return get().patchMyPreferences({
+      developerModeUnlocked: false,
+      developerMode: false,
+    });
   },
 
   // Direct authentication setter (for programmatic login)
@@ -370,10 +704,17 @@ const useAuthManagementStore = create(
 
   // Permission check methods (ROLE-BASED)
   can: (permissionCode) => {
-    const { user, permissions, currentRole } = get();
+    const { user, permissions, currentRole, profile } = get();
     
     // Super Admin has god-mode access - always return true
-    if (user?.id === 'super-admin-sheddy-001' || user?.email === 'Shahidmultaniii' || currentRole === 'Super Admin') {
+    if (
+      user?.id === 'super-admin-sheddy-001' ||
+      user?.email === 'Shahidmultaniii' ||
+      user?.email === 'admin@malwatrolley.com' ||
+      user?.email === 'malwatrolley@gmail.com' ||
+      currentRole === 'Super Admin' ||
+      profile?.role === 'Super Admin'
+    ) {
       return true;
     }
     

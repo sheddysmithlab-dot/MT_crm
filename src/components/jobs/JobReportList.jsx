@@ -2,7 +2,10 @@ import { Edit, Trash2, Eye } from 'lucide-react';
 import Button from '@/components/ui/Button';
 import Modal from '@/components/ui/Modal';
 import AssignedManagerLine from '@/components/jobs/AssignedManagerLine';
-import { normalizeAssignedManager } from '@/utils/jobAssignment';
+import { getAssignedManagerLabel, normalizeAssignedManager } from '@/utils/jobAssignment';
+import { getFinalSettledAmount, parseMoney } from '@/utils/settledAmount';
+import { resolveInvoiceBillTotal } from '@/utils/invoiceTotals';
+import { handleWhatsAppLinkClick, toWhatsAppLink } from '@/utils/whatsapp';
 import { useState } from 'react';
 
 const STATUS_COLORS = {
@@ -11,7 +14,9 @@ const STATUS_COLORS = {
   'approve-next-step': 'bg-green-400',
   'deal-not-done': 'bg-gray-500',
   'complete': 'bg-blue-500',
+  'completed': 'bg-blue-500',
   'hold': 'bg-red-500',
+  'on-hold': 'bg-red-500',
 };
 
 const STATUS_LABELS = {
@@ -20,7 +25,9 @@ const STATUS_LABELS = {
   'approve-next-step': 'Approve for Next Step',
   'deal-not-done': 'Deal Not Done',
   'complete': 'Complete',
+  'completed': 'Completed',
   'hold': 'Hold for Material',
+  'on-hold': 'Hold for Material',
 };
 
 const formatAssignedManager = (record) => {
@@ -29,30 +36,80 @@ const formatAssignedManager = (record) => {
   return `${manager.name || '--'}${manager.phone ? ` | ${manager.phone}` : ''}`;
 };
 
-// Helper function to get total amount from record (handles different field names)
-const getTotalAmount = (record) => {
-  // Prefer the settled/payable amount when it was recorded, so the list matches
-  // what the edit screen shows. Falls back to the computed total for records
-  // (estimates, older challans, …) that never stored a settled amount.
-  const settled = parseFloat(record.final_settled_amount);
-  if (!isNaN(settled) && settled > 0) return settled;
-  const total = record.total || record.total_amount || record.grand_total || 0;
-  return parseFloat(total) || 0;
+/** Bill / estimate total — not the settled override. */
+const getBillTotal = (record, stepName) => {
+  if (stepName === 'Invoice') return resolveInvoiceBillTotal(record);
+  return parseMoney(
+    record?.total ??
+      record?.total_amount ??
+      record?.totalAmount ??
+      record?.grand_total ??
+      record?.grandTotal ??
+      0
+  );
 };
 
+/**
+ * Explicit final settled only (no fallback to bill total).
+ * Returns null when unset so the UI can show "—".
+ */
+const getExplicitSettledAmount = (record) => {
+  if (!record || typeof record !== 'object') return null;
+  const raw = record.final_settled_amount ?? record.finalSettledAmount;
+  if (raw == null || raw === '') return null;
+  const n = parseMoney(raw);
+  return Number.isFinite(n) ? n : null;
+};
+
+// Fallback display amount for non-challan steps (Invoice recovers from line items when totals are 0)
+const getTotalAmount = (record, stepName) =>
+  stepName === 'Invoice' ? resolveInvoiceBillTotal(record) : getFinalSettledAmount(record);
+
+const formatInr = (n, opts = {}) =>
+  Number(n || 0).toLocaleString('en-IN', {
+    minimumFractionDigits: opts.minimumFractionDigits ?? 2,
+    maximumFractionDigits: opts.maximumFractionDigits ?? 2,
+  });
+
 const PAGE_SIZE = 15;
+
+const formatListDate = (value) => {
+  const day = String(value || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}/.test(day)) return '—';
+  const [year, month, date] = day.split('-');
+  return `${date}/${month}/${year}`;
+};
+
+const estimateDateOf = (record) => record?.estimate_date || record?.estimateDate || '';
+
+const amountColumnLabel = (stepName) => {
+  switch (stepName) {
+    case 'Inspection':
+      return 'Expected Amount';
+    case 'Estimate':
+      return 'Estimated Amount';
+    case 'Job Sheet':
+      return 'Total Amount';
+    case 'Invoice':
+      return 'Invoiced Amount';
+    default:
+      return 'Settled Amount';
+  }
+};
 
 const JobReportList = ({ records, onEdit, onDelete, stepName, showStatus = true }) => {
   const [viewRecord, setViewRecord] = useState(null);
   const [isViewModalOpen, setIsViewModalOpen] = useState(false);
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const showAssignedManager = stepName !== 'Invoice';
+  const showSettleSplit = stepName === 'Chalan';
+  const amountLabel = amountColumnLabel(stepName);
 
-  // Sort records by date descending (latest first)
+  // Labour bills sort by the live estimate date. Other steps keep their document date.
   const sortedRecords = [...records].sort((a, b) => {
-    const da = new Date(a.date || 0);
-    const db = new Date(b.date || 0);
-    return db - da;
+    const pick = (record) =>
+      showSettleSplit ? (estimateDateOf(record) || record.date || 0) : (record.date || 0);
+    return new Date(pick(b)) - new Date(pick(a));
   });
   const visibleRecords = sortedRecords.slice(0, visibleCount);
 
@@ -72,12 +129,102 @@ const JobReportList = ({ records, onEdit, onDelete, stepName, showStatus = true 
     );
   }
 
+  const vehicleOf = (r) =>
+    r.vehicleNo || r.vehicle_no || r.vehicleNumber || r.vehicle_number || '-';
+  const partyOf = (r) =>
+    r.partyName || r.party_name || r.ownerName || r.owner_name || r.customerName || r.customer_name || '-';
+
   return (
     <div className="mt-6 border-t pt-6 dark:border-gray-700">
-      <h4 className="font-semibold text-lg mb-4 text-gray-900 dark:text-white">
+      <h4 className="font-semibold text-base sm:text-lg mb-3 sm:mb-4 text-gray-900 dark:text-white">
         {stepName} Reports
       </h4>
-      <div className="overflow-x-auto">
+
+      {/* Mobile quick cards */}
+      <div className="md:hidden space-y-3">
+        {visibleRecords.map((record) => {
+          const settled = getExplicitSettledAmount(record);
+          const billTotal = getBillTotal(record, stepName);
+          return (
+          <article
+            key={record.id}
+            className="rounded-2xl border border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-gray-900/50 p-3.5 active:scale-[0.99] transition-transform"
+          >
+            <div className="flex items-start justify-between gap-2 mb-2">
+              <div className="min-w-0">
+                <p className="text-lg font-extrabold tracking-wide text-brand-dark dark:text-white truncate">
+                  {vehicleOf(record)}
+                </p>
+                <p className="text-sm text-gray-600 dark:text-gray-300 truncate">{partyOf(record)}</p>
+              </div>
+              {showSettleSplit ? (
+                <div className="text-right shrink-0 tabular-nums">
+                  <p className="text-xs text-gray-500 dark:text-gray-400">Bill ₹{formatInr(billTotal, { maximumFractionDigits: 0, minimumFractionDigits: 0 })}</p>
+                  <p className="text-base font-bold text-brand-red">
+                    Settled {settled == null ? '—' : `₹${formatInr(settled, { maximumFractionDigits: 0, minimumFractionDigits: 0 })}`}
+                  </p>
+                </div>
+              ) : (
+                <p className="text-base font-bold text-brand-red tabular-nums shrink-0">
+                  ₹{getTotalAmount(record, stepName).toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-gray-500 dark:text-gray-400 mb-3">
+              {showStatus && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-600 px-2 py-0.5">
+                  <span className={`w-2 h-2 rounded-full ${STATUS_COLORS[record.status] || 'bg-gray-400'}`} />
+                  {STATUS_LABELS[record.status] || record.status || 'N/A'}
+                </span>
+              )}
+              {showSettleSplit && (
+                <span>Est {formatListDate(estimateDateOf(record))}</span>
+              )}
+              <span>{showSettleSplit ? `Bill ${formatListDate(record.date)}` : (record.date ? new Date(record.date).toLocaleDateString() : '—')}</span>
+              {record.invoice_no && <span className="text-blue-600">Inv {record.invoice_no}</span>}
+              {record.challan_no && <span className="text-green-600">Ch {record.challan_no}</span>}
+            </div>
+            {showAssignedManager && (
+              <p className="text-xs text-blue-700 dark:text-blue-300 mb-3 truncate">
+                Mgr: {formatAssignedManager(record)}
+              </p>
+            )}
+            <div className="flex items-center justify-end gap-2 pt-1 border-t border-gray-100 dark:border-gray-700/80">
+              <button
+                type="button"
+                onClick={() => handleView(record)}
+                className="mobile-icon-btn text-violet-600 dark:text-violet-400"
+                aria-label="View"
+                title="View"
+              >
+                <Eye className="h-5 w-5" strokeWidth={2} />
+              </button>
+              <button
+                type="button"
+                onClick={() => onEdit(record)}
+                className="mobile-icon-btn text-sky-600 dark:text-sky-400 border-sky-200 dark:border-sky-800"
+                aria-label="Edit"
+                title="Edit"
+              >
+                <Edit className="h-5 w-5" strokeWidth={2} />
+              </button>
+              <button
+                type="button"
+                onClick={() => onDelete(record.id)}
+                className="mobile-icon-btn text-red-600 dark:text-red-400 border-red-200 dark:border-red-900"
+                aria-label="Delete"
+                title="Delete"
+              >
+                <Trash2 className="h-5 w-5" strokeWidth={2} />
+              </button>
+            </div>
+          </article>
+          );
+        })}
+      </div>
+
+      {/* Desktop table */}
+      <div className="hidden md:block overflow-x-auto">
         <table className="w-full text-sm border border-gray-200 dark:border-gray-700">
           <thead className="bg-gray-100 dark:bg-gray-800 text-left">
             <tr>
@@ -91,8 +238,18 @@ const JobReportList = ({ records, onEdit, onDelete, stepName, showStatus = true 
               )}
               <th className="py-0.5 px-2 border-b dark:border-gray-700">Invoice No</th>
               <th className="py-0.5 px-2 border-b dark:border-gray-700">Challan No</th>
-              <th className="py-0.5 px-2 border-b dark:border-gray-700">Date</th>
-              <th className="py-0.5 px-2 border-b dark:border-gray-700 text-right">Total Amount</th>
+              {showSettleSplit && (
+                <th className="py-0.5 px-2 border-b dark:border-gray-700">Estimation Date</th>
+              )}
+              <th className="py-0.5 px-2 border-b dark:border-gray-700">{showSettleSplit ? 'Challan Date' : 'Date'}</th>
+              {showSettleSplit ? (
+                <>
+                  <th className="py-0.5 px-2 border-b dark:border-gray-700 text-right">Bill Total</th>
+                  <th className="py-0.5 px-2 border-b dark:border-gray-700 text-right">Settled Amount</th>
+                </>
+              ) : (
+                <th className="py-0.5 px-2 border-b dark:border-gray-700 text-right">{amountLabel}</th>
+              )}
               <th className="py-0.5 px-2 border-b dark:border-gray-700 text-right">Actions</th>
             </tr>
           </thead>
@@ -116,10 +273,10 @@ const JobReportList = ({ records, onEdit, onDelete, stepName, showStatus = true 
                   </td>
                 )}
                 <td className="py-0.5 px-2 font-medium text-gray-900 dark:text-white">
-                  {record.vehicleNo || record.vehicle_no || record.vehicleNumber || record.vehicle_number || '-'}
+                  {vehicleOf(record)}
                 </td>
                 <td className="py-0.5 px-2 text-gray-700 dark:text-gray-300">
-                  {record.partyName || record.party_name || record.ownerName || record.owner_name || record.customerName || record.customer_name || '-'}
+                  {partyOf(record)}
                 </td>
                 {showAssignedManager && (
                   <td className="py-0.5 px-2 text-blue-700 dark:text-blue-300">
@@ -132,12 +289,31 @@ const JobReportList = ({ records, onEdit, onDelete, stepName, showStatus = true 
                 <td className="py-0.5 px-2 font-medium text-green-600 dark:text-green-400">
                   {record.challan_no || 'N/A'}
                 </td>
+                {showSettleSplit && (
+                  <td className="py-0.5 px-2 text-gray-700 dark:text-gray-300">
+                    {formatListDate(estimateDateOf(record))}
+                  </td>
+                )}
                 <td className="py-0.5 px-2 text-gray-700 dark:text-gray-300">
-                  {new Date(record.date).toLocaleDateString()}
+                  {showSettleSplit ? formatListDate(record.date) : (record.date ? new Date(record.date).toLocaleDateString() : '—')}
                 </td>
-                <td className="py-0.5 px-2 text-right font-semibold text-gray-900 dark:text-white">
-                  ₹{getTotalAmount(record).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                </td>
+                {showSettleSplit ? (
+                  <>
+                    <td className="py-0.5 px-2 text-right text-gray-800 dark:text-gray-200 tabular-nums">
+                      ₹{formatInr(getBillTotal(record, stepName))}
+                    </td>
+                    <td className="py-0.5 px-2 text-right font-semibold text-gray-900 dark:text-white tabular-nums">
+                      {(() => {
+                        const settled = getExplicitSettledAmount(record);
+                        return settled == null ? '—' : `₹${formatInr(settled)}`;
+                      })()}
+                    </td>
+                  </>
+                ) : (
+                  <td className="py-0.5 px-2 text-right font-semibold text-gray-900 dark:text-white">
+                    ₹{getTotalAmount(record, stepName).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </td>
+                )}
                 <td className="py-0.5 px-2">
                   <div className="flex justify-end gap-1">
                     <Button
@@ -226,11 +402,45 @@ const JobReportList = ({ records, onEdit, onDelete, stepName, showStatus = true 
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <p className="text-sm"><span className="font-bold">Vehicle No:</span> {viewRecord.vehicleNo || viewRecord.vehicle_no || viewRecord.vehicleNumber || viewRecord.vehicle_number || 'N/A'}</p>
-                      <p className="text-sm"><span className="font-bold">Party Name:</span> {viewRecord.partyName || viewRecord.party_name || viewRecord.ownerName || viewRecord.owner_name || viewRecord.customerName || 'N/A'}</p>
-                      <p className="text-sm"><span className="font-bold">Status:</span> {viewRecord.status || 'N/A'}</p>
+                      <p className="text-sm">
+                        <span className="font-bold">Party Name:</span>{' '}
+                        {viewRecord.partyName || viewRecord.party_name || viewRecord.ownerName || viewRecord.owner_name || viewRecord.customerName || 'N/A'}
+                        {(() => {
+                          const phone = viewRecord.phone || viewRecord.contact_no || viewRecord.contactNo || '';
+                          if (!phone) return null;
+                          const href = toWhatsAppLink(phone);
+                          return (
+                            <>
+                              {', '}
+                              {href ? (
+                                <a
+                                  href={href}
+                                  onClick={(e) => handleWhatsAppLinkClick(e, phone)}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  style={{ color: '#2563eb', textDecoration: 'underline' }}
+                                >
+                                  {phone}
+                                </a>
+                              ) : phone}
+                            </>
+                          );
+                        })()}
+                      </p>
+                      {stepName === 'Estimate' ? (
+                        <p className="text-sm"><span className="font-bold">GST No:</span> {viewRecord.gst_number || viewRecord.gstNumber || viewRecord.gstin || 'N/A'}</p>
+                      ) : (
+                        <p className="text-sm"><span className="font-bold">Status:</span> {viewRecord.status || 'N/A'}</p>
+                      )}
                     </div>
                     <div className="text-right">
                       <p className="text-sm"><span className="font-bold">{stepName} Date:</span> {viewRecord.date ? new Date(viewRecord.date).toLocaleDateString('en-GB') : 'N/A'}</p>
+                      {stepName === 'Estimate' && (
+                        <>
+                          <p className="text-sm"><span className="font-bold">Status:</span> {viewRecord.status || 'N/A'}</p>
+                          <p className="text-sm"><span className="font-bold">Assigned Manager:</span> {getAssignedManagerLabel(viewRecord) || 'N/A'}</p>
+                        </>
+                      )}
                       {viewRecord.invoice_no && (
                         <p className="text-sm"><span className="font-bold">Invoice No:</span> {viewRecord.invoice_no}</p>
                       )}
@@ -256,6 +466,12 @@ const JobReportList = ({ records, onEdit, onDelete, stepName, showStatus = true 
                         {viewRecord.date ? new Date(viewRecord.date).toLocaleDateString('en-IN') : 'N/A'}
                       </p>
                     </div>
+                    {stepName === 'Chalan' && (
+                      <div className="bg-gray-50 dark:bg-gray-800 p-2 rounded">
+                        <span className="text-sm font-semibold text-gray-600 dark:text-gray-400">Estimation Date:</span>
+                        <p className="font-bold text-lg">{formatListDate(estimateDateOf(viewRecord))}</p>
+                      </div>
+                    )}
                     <div className="bg-gray-50 dark:bg-gray-800 p-2 rounded">
                       <span className="text-sm font-semibold text-gray-600 dark:text-gray-400">Party Name:</span>
                       <p className="font-semibold">{viewRecord.partyName || viewRecord.party_name || viewRecord.ownerName || 'N/A'}</p>
@@ -273,7 +489,7 @@ const JobReportList = ({ records, onEdit, onDelete, stepName, showStatus = true 
               )}
             </div>
 
-            {showAssignedManager && (
+            {showAssignedManager && stepName !== 'Estimate' && (
               <AssignedManagerLine manager={viewRecord} className="mb-4" />
             )}
 
@@ -421,12 +637,18 @@ const JobReportList = ({ records, onEdit, onDelete, stepName, showStatus = true 
 
                 {viewRecord.discount !== undefined && (
                   <div className="flex justify-between border-b border-gray-300 dark:border-gray-600 pb-1">
-                    <span className="font-semibold">Discount:</span>
+                    <span className="font-semibold">
+                      Discount
+                      {stepName === 'Estimate' && (parseFloat(viewRecord.discount_percent) || 0) > 0
+                        ? ` (${parseFloat(viewRecord.discount_percent).toFixed(2)}%)`
+                        : ''}
+                      :
+                    </span>
                     <span className="font-bold">{parseFloat(viewRecord.discount || 0)}</span>
                   </div>
                 )}
 
-                {viewRecord.round_off !== undefined && (
+                {stepName !== 'Estimate' && viewRecord.round_off !== undefined && (
                   <div className="flex justify-between border-b border-gray-300 dark:border-gray-600 pb-1">
                     <span className="font-semibold">Round Off:</span>
                     <span className="font-bold">{parseFloat(viewRecord.round_off || 0)}</span>
@@ -437,6 +659,19 @@ const JobReportList = ({ records, onEdit, onDelete, stepName, showStatus = true 
                   <span className="font-bold">Total:</span>
                   <span className="font-bold">₹{parseFloat(viewRecord.total || 0).toFixed(2)}</span>
                 </div>
+
+                {(() => {
+                  const settled = getExplicitSettledAmount(viewRecord);
+                  if (settled == null) return null;
+                  return (
+                    <div className="flex justify-between border-b-2 border-green-500 pb-1 text-lg">
+                      <span className="font-bold">Final Settled:</span>
+                      <span className="font-bold text-green-600 dark:text-green-400">
+                        ₹{settled.toFixed(2)}
+                      </span>
+                    </div>
+                  );
+                })()}
 
                 {(viewRecord.advancePayment || viewRecord.advance_payment) && (
                   <div className="flex justify-between border-b border-gray-300 dark:border-gray-600 pb-1">
@@ -449,7 +684,14 @@ const JobReportList = ({ records, onEdit, onDelete, stepName, showStatus = true 
                   </div>
                 )}
 
-                {(viewRecord.advancePayment || viewRecord.advance_payment || viewRecord.balance_due) && (
+                {stepName === 'Estimate' ? (
+                  <div className="flex justify-between text-xl pt-1">
+                    <span className="font-bold">Final Amount:</span>
+                    <span className="font-bold text-red-600 dark:text-red-400">
+                      ₹{parseFloat(viewRecord.total || 0).toFixed(2)}
+                    </span>
+                  </div>
+                ) : (viewRecord.advancePayment || viewRecord.advance_payment || viewRecord.balance_due) && (
                   <div className="flex justify-between text-xl pt-1">
                     <span className="font-bold">Balance Due:</span>
                     <span className="font-bold text-red-600 dark:text-red-400">

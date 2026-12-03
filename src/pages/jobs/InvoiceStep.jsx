@@ -2,9 +2,10 @@ import { useState, useEffect } from "react";
 import Card from "@/components/ui/Card";
 import Button from "@/components/ui/Button";
 import Modal from "@/components/ui/Modal";
-import { Save, Printer } from "lucide-react";
+import { Save, Printer, RefreshCw } from "lucide-react";
+import SendForApprovalButton from "@/components/approvals/SendForApprovalButton";
 import { jsPDF } from "jspdf";
-import html2canvas from "html2canvas";
+import { html2canvasExport } from "@/utils/printHelpers";
 import JobSearchBar from "@/components/jobs/JobSearchBar";
 import { openPrintPreview, PRINT_PRESETS } from '@/utils/printHelpers';
 import JobReportList from "@/components/jobs/JobReportList";
@@ -13,9 +14,24 @@ import { dbOperations } from "@/lib/db";
 import { createLedgerEntry } from "@/utils/dataFlow";
 import { toast } from "sonner";
 import useMultiplierStore from "@/store/multiplierStore";
-import { broadcastDataChange } from "@/utils/dataSync";
+import { broadcastDataChange, DATA_SYNC_EVENT } from "@/utils/dataSync";
 import useCompanyStore from "@/store/companyStore";
 import { saveRateListMemory } from "@/utils/rateListMemory";
+import { generateNextInvoiceNumber, insertInvoiceWithUniqueNumber } from "@/utils/invoiceNumber";
+import { computeInvoiceTotals } from "@/utils/invoiceTotals";
+import { ledgerCredit, ledgerDebit, textHasInvoiceNo } from "@/utils/invoiceLedgerSync";
+import FitZoomPane from "@/components/FitZoomPane";
+import { uploadJobPdf } from "@/api/estimatePdfs";
+import { toItemsArray } from "@/utils/jsonField";
+import { mergePreferNonEmpty } from "@/utils/apiDbBridge";
+import {
+  blobToBase64,
+  invoiceWhatsAppText,
+  sendWhatsAppText,
+  toWaPhone,
+} from "@/utils/whatsapp";
+import { ensureJobUid, getJobUid, withJobUid } from "@/utils/jobUid";
+import DevJobUidChip from "@/components/DevJobUidChip";
 
 // Cash Receipt Modal Component
 const CashReceiptModal = ({ isOpen, onClose, onSubmit, customerName, maxAmount }) => {
@@ -204,21 +220,148 @@ const InvoiceStep = ({ job, onUpdate }) => {
     }
   };
 
-  const handleSavePDF = () => {
+  const buildInvoicePdf = async () => {
     const input = document.getElementById("invoice-body");
-    html2canvas(input, { scale: 2 }).then((canvas) => {
-      const imgData = canvas.toDataURL("image/png");
-      const pdf = new jsPDF("p", "mm", "a4");
-      const pdfWidth = pdf.internal.pageSize.getWidth();
-      const pdfHeight = (canvas.height * pdfWidth) / canvas.width;
-      pdf.addImage(imgData, "PNG", 0, 0, pdfWidth, pdfHeight);
-      const filename = jobCtx.vehicleNo ? `${jobCtx.vehicleNo}_invoice.pdf` : "invoice.pdf";
-      pdf.save(filename);
+    if (!input) {
+      toast.error('Invoice not found. Please try again.');
+      return null;
+    }
+
+    const clone = input.cloneNode(true);
+    clone.style.position = 'fixed';
+    clone.style.top = '-9999px';
+    clone.style.left = '-9999px';
+    clone.style.width = '794px';
+    clone.style.background = '#fff';
+    clone.style.padding = '0';
+    clone.style.margin = '0';
+    clone.style.overflow = 'visible';
+    clone.style.fontFamily = "'Segoe UI', Tahoma, Geneva, Verdana, sans-serif";
+    clone.style.fontSize = '13px';
+    clone.style.color = '#000';
+    clone.querySelectorAll('*').forEach((el) => {
+      const cs = window.getComputedStyle(el);
+      const ml = parseFloat(cs.marginLeft) || 0;
+      const mr = parseFloat(cs.marginRight) || 0;
+      if (ml < 0 || mr < 0) {
+        el.style.marginLeft = '0';
+        el.style.marginRight = '0';
+        el.style.width = '100%';
+      }
+      if (cs.overflow === 'auto' || cs.overflow === 'hidden') {
+        el.style.overflow = 'visible';
+      }
     });
+    clone.querySelectorAll('input').forEach((el) => {
+      el.style.border = 'none';
+      el.style.outline = 'none';
+      el.style.background = 'transparent';
+      el.style.width = 'auto';
+    });
+    clone.querySelectorAll('button, .no-print').forEach((el) => {
+      el.style.display = 'none';
+    });
+    document.body.appendChild(clone);
+    await new Promise((r) => setTimeout(r, 300));
+
+    const cloneHeight = clone.scrollHeight + 80;
+    const canvas = await html2canvasExport(clone, {
+      scale: 2,
+      useCORS: true,
+      logging: false,
+      backgroundColor: '#ffffff',
+      width: 794,
+      height: cloneHeight,
+      windowWidth: 794,
+      windowHeight: cloneHeight,
+      scrollY: 0,
+      scrollX: 0,
+    });
+    document.body.removeChild(clone);
+
+    const imgData = canvas.toDataURL("image/jpeg", 0.98);
+    const pdf = new jsPDF("p", "mm", "a4");
+    const pageWidth = pdf.internal.pageSize.getWidth();
+    const pageHeight = pdf.internal.pageSize.getHeight();
+    const margin = 10;
+    const imgWidth = pageWidth - 2 * margin;
+    const imgHeight = (canvas.height * imgWidth) / canvas.width;
+    let heightLeft = imgHeight;
+    let position = margin;
+    pdf.addImage(imgData, "JPEG", margin, position, imgWidth, imgHeight, undefined, 'SLOW');
+    heightLeft -= (pageHeight - 2 * margin);
+    while (heightLeft > 0) {
+      position = -(imgHeight - heightLeft) + margin;
+      pdf.addPage();
+      pdf.addImage(imgData, "JPEG", margin, position, imgWidth, imgHeight, undefined, 'SLOW');
+      heightLeft -= (pageHeight - 2 * margin);
+    }
+
+    const filename = jobCtx.vehicleNo ? `${jobCtx.vehicleNo}_invoice.pdf` : "invoice.pdf";
+    return { pdf, filename };
   };
 
-  // Print
+  const handleSavePDF = async () => {
+    try {
+      const built = await buildInvoicePdf();
+      if (!built) return;
+      built.pdf.save(built.filename);
+      toast.success('Invoice PDF saved successfully');
+    } catch (error) {
+      console.error('PDF generation error:', error);
+      toast.error('Failed to save Invoice PDF. Please try again.');
+    }
+  };
 
+  const getInvoicePhone = () =>
+    selectedCustomerDetails?.phone || jobCtx.contactNo || jobCtx.phone || '';
+
+  const handleSendWhatsApp = async () => {
+    const phone = getInvoicePhone();
+    if (!toWaPhone(phone)) {
+      toast.error('Customer mobile number missing');
+      return;
+    }
+    try {
+      const built = await buildInvoicePdf();
+      if (!built) return;
+      const { pdf, filename } = built;
+      const blob = pdf.output('blob');
+      const base64 = await blobToBase64(blob);
+      const workItems = [...(jobSheetEstimate || []), ...(extraWork || [])];
+
+      toast.message('PDF server pe save ho rahi hai...');
+      const uploaded = await uploadJobPdf({
+        filename,
+        base64,
+        docType: 'invoice',
+        vehicleNo: jobCtx.vehicleNo,
+        partyName: jobCtx.partyName || selectedCustomerDetails?.name,
+        referenceId: invoiceData?.id || null,
+        phone: toWaPhone(phone),
+      });
+      const downloadUrl = uploaded?.downloadUrl;
+      if (!downloadUrl) {
+        toast.error('PDF server pe save nahi hui');
+        return;
+      }
+      const text = invoiceWhatsAppText({
+        vehicleNo: jobCtx.vehicleNo,
+        items: workItems,
+        amount: finalTotal,
+        downloadUrl,
+      });
+      const sent = await sendWhatsAppText(phone, text);
+      if (sent?.ok) {
+        toast.success('WhatsApp me Invoice download link ready hai');
+      } else {
+        toast.error(sent?.error || 'WhatsApp open nahi hua');
+      }
+    } catch (error) {
+      console.error('WhatsApp send error:', error);
+      toast.error(error?.message || 'Failed to send on WhatsApp. Please try again.');
+    }
+  };
 
   const handleSaveInvoice = async () => {
     try {
@@ -238,14 +381,14 @@ const InvoiceStep = ({ job, onUpdate }) => {
       const date = new Date().toISOString().split('T')[0];
       const subtotal = allItems.reduce((s, i) => s + (i.total || 0), 0);
       
-      // Calculate GST based on type
-      const gstAmt = (subtotal * 18) / 100;
-      const cgst = gstType === "CGST+SGST" ? (subtotal * 9) / 100 : 0;
-      const sgst = gstType === "CGST+SGST" ? (subtotal * 9) / 100 : 0;
-      const igst = gstType === "IGST" ? (subtotal * 18) / 100 : 0;
-      
-      const totalAfterDisc = subtotal + gstAmt - (discount || 0);
-      const final = totalAfterDisc + parseFloat(roundOff || 0);
+      const {
+        taxable: taxableAmount,
+        tax: gstAmt,
+        cgst,
+        sgst,
+        igst,
+        total: final,
+      } = computeInvoiceTotals({ subtotal, discount, roundOff, gstType });
 
       // Get customer details
       let customerId = customer;
@@ -259,16 +402,18 @@ const InvoiceStep = ({ job, onUpdate }) => {
       }
 
       const vehicleNo = jobCtx.vehicleNo || '';
+      const visitUid = ensureJobUid(jobCtx);
 
-      // Check for duplicate with same vehicle and date
+      // Update only when editing a known invoice id — never merge by vehicle+date
       const allRecords = await dbOperations.getAll('invoices');
-      const existingRecord = allRecords.find(
-        record => record.vehicle_no === vehicleNo && record.date === date
-      );
+      const existingRecord = currentInvoiceId
+        ? allRecords.find((record) => String(record.id) === String(currentInvoiceId))
+        : null;
 
-      const invoiceData = {
+      let finalInvoiceNo = invoiceNo;
+      const invoiceData = withJobUid({
         date,
-        invoice_no: invoiceNo,
+        invoice_no: finalInvoiceNo,
         challan_no: challanNo || undefined,
         source: invoiceSource,
         vehicle_no: vehicleNo || undefined,
@@ -280,6 +425,7 @@ const InvoiceStep = ({ job, onUpdate }) => {
         balance_due: final - paymentAmount,
         items: allItems,
         subtotal,
+        taxable_amount: taxableAmount,
         gst_type: gstType,
         cgst: cgst,
         sgst: sgst,
@@ -288,26 +434,20 @@ const InvoiceStep = ({ job, onUpdate }) => {
         discount: discount || 0,
         round_off: parseFloat(roundOff || 0),
         total: final,
+        total_amount: final,
+        final_settled_amount: final,
         status: completionStatus,
         remark: completionRemark || undefined,
         payment_status: paymentAmount >= final ? 'paid' : 'pending'
-      };
+      }, visitUid);
 
       let invoiceId = null;
 
       if (existingRecord) {
-        // Show confirmation for update
-        const confirmed = window.confirm(
-          `An invoice already exists for Vehicle: ${vehicleNo} on Date: ${date}.\n\nDo you want to UPDATE the existing record?`
-        );
-        
-        if (!confirmed) {
-          return;
-        }
-
-        // Update existing invoice
+        // Update existing invoice (edit path only)
         await dbOperations.update('invoices', existingRecord.id, invoiceData);
         invoiceId = existingRecord.id;
+        setCurrentInvoiceId(existingRecord.id);
 
         // Update sell_challan if exists
         const allChallans = await dbOperations.getAll('sell_challans');
@@ -328,20 +468,29 @@ const InvoiceStep = ({ job, onUpdate }) => {
             tax: gstAmt,
             discount: discount || 0,
             total: final,
+            total_amount: final,
+            final_settled_amount: final,
             status: 'invoiced',
             invoice_id: existingRecord.id,
-            invoice_no: invoiceNo,
+            invoice_no: finalInvoiceNo,
           });
         }
 
         toast.success('Invoice updated successfully');
       } else {
         // Save new invoice to invoices table
-        const invoice = await dbOperations.insert('invoices', invoiceData);
+        const { invoice, invoiceNo: savedNo } = await insertInvoiceWithUniqueNumber(invoiceData);
         invoiceId = invoice.id;
+        setCurrentInvoiceId(invoice.id);
+        if (savedNo !== finalInvoiceNo) {
+          toast.message(`${finalInvoiceNo} pehle delete hue invoice ka number tha — invoice ${savedNo} se save hua`);
+          finalInvoiceNo = savedNo;
+          invoiceData.invoice_no = savedNo;
+          setInvoiceNo(savedNo);
+        }
 
         // Also save to sell_challans table for consistency
-        await dbOperations.insert('sell_challans', {
+        await dbOperations.insert('sell_challans', withJobUid({
           date,
           vehicle_no: vehicleNo || undefined,
           party_name: jobCtx.partyName || undefined,
@@ -355,10 +504,12 @@ const InvoiceStep = ({ job, onUpdate }) => {
           tax: gstAmt,
           discount: discount || 0,
           total: final,
+          total_amount: final,
+          final_settled_amount: final,
           status: 'invoiced',
           invoice_id: invoice.id,
-          invoice_no: invoiceNo,
-        });
+          invoice_no: finalInvoiceNo,
+        }, visitUid));
         
         // Save sell rate history for all items
         for (const item of allItems) {
@@ -404,17 +555,26 @@ const InvoiceStep = ({ job, onUpdate }) => {
           
           const allLedgerEntries = await dbOperations.getAll('customer_ledger_entries');
           // Unique identifier: challan_no + vehicle_no + date
-          const uniqueChallan = challanNo || invoiceNo;
+          const uniqueChallan = challanNo || finalInvoiceNo;
           
           console.log('Unique Key: challan/invoice:', uniqueChallan, 'vehicle:', vehicleNo, 'date:', date);
           
-          // Check if a ledger entry exists with matching challan + vehicle + date combo
-          let existingInvoiceLedger = allLedgerEntries.find(entry => 
+          const sameDay = (a, b) => String(a || '').slice(0, 10) === String(b || '').slice(0, 10);
+          const norm = (v) => String(v || '').trim().toLowerCase();
+          // Match the row the ledger actually shows: invoice id, invoice number
+          // (including inside the work text), or challan. Exact date+plate used
+          // to miss the row, so the old debit stayed after an edit.
+          let existingInvoiceLedger = allLedgerEntries.find(entry =>
             entry.customer_id === customerId &&
-            (entry.type === 'sale' || entry.type === 'invoice') &&
-            (entry.challan_no === challanNo || entry.invoice_no === invoiceNo) &&
-            entry.vehicle_no === vehicleNo &&
-            entry.entry_date === date
+            (entry.type === 'sale' || entry.type === 'invoice' || entry.reference_type === 'invoice') &&
+            (parseFloat(entry.debit || entry.debit_amount || 0) > 0) &&
+            (
+              (invoiceId && entry.reference_id === invoiceId) ||
+              (finalInvoiceNo && (norm(entry.invoice_no) === norm(finalInvoiceNo) || textHasInvoiceNo(entry.description, finalInvoiceNo))) ||
+              (challanNo && norm(entry.challan_no) === norm(challanNo))
+            ) &&
+            (!entry.vehicle_no || !vehicleNo || norm(entry.vehicle_no) === norm(vehicleNo)) &&
+            (!entry.entry_date || !date || sameDay(entry.entry_date, date))
           );
           
           console.log('Existing ledger entry:', existingInvoiceLedger);
@@ -422,18 +582,17 @@ const InvoiceStep = ({ job, onUpdate }) => {
           if (existingInvoiceLedger) {
             // Update existing ledger entry
             console.log('✅ Updating existing ledger entry:', existingInvoiceLedger.id);
-            await dbOperations.update('customer_ledger_entries', existingInvoiceLedger.id, {
+            await dbOperations.update('customer_ledger_entries', existingInvoiceLedger.id, withJobUid({
               type: 'invoice',
               description: `Invoice - ${uniqueChallan} | ${vehicleNo}`,
-              debit: final,
-              credit: 0,
+              ...ledgerDebit(final),
               reference_type: 'invoice',
               reference_id: invoiceId,
-              invoice_no: invoiceNo,
+              invoice_no: finalInvoiceNo,
               challan_no: challanNo || undefined,
               vehicle_no: vehicleNo || undefined,
               entry_date: date,
-            });
+            }, visitUid));
             
             console.log('✅ Updated ledger entry with invoice total:', final);
             
@@ -445,19 +604,18 @@ const InvoiceStep = ({ job, onUpdate }) => {
           } else {
             // Create new invoice ledger entry (debit - customer owes us)
             console.log('Creating new invoice ledger entry');
-            const invoiceLedgerEntry = await dbOperations.insert('customer_ledger_entries', {
+            const invoiceLedgerEntry = await dbOperations.insert('customer_ledger_entries', withJobUid({
               customer_id: customerId,
               entry_date: date,
               type: 'invoice',
               description: `Invoice - ${uniqueChallan} | ${vehicleNo}`,
-              debit: final,
-              credit: 0,
+              ...ledgerDebit(final),
               reference_type: 'invoice',
               reference_id: invoiceId,
-              invoice_no: invoiceNo,
+              invoice_no: finalInvoiceNo,
               challan_no: challanNo || undefined,
               vehicle_no: vehicleNo || undefined,
-            });
+            }, visitUid));
             
             console.log('✅ Created new ledger entry with invoice total:', final);
             
@@ -471,24 +629,23 @@ const InvoiceStep = ({ job, onUpdate }) => {
             const existingPaymentEntry = allLedgerEntries.find(entry =>
               entry.customer_id === customerId &&
               entry.type === 'payment' &&
-              (entry.challan_no === challanNo || entry.invoice_no === invoiceNo) &&
+              (entry.challan_no === challanNo || entry.invoice_no === finalInvoiceNo) &&
               entry.vehicle_no === vehicleNo &&
               entry.entry_date === date
             );
             
             if (existingPaymentEntry) {
               // Update existing payment
-              await dbOperations.update('customer_ledger_entries', existingPaymentEntry.id, {
+              await dbOperations.update('customer_ledger_entries', existingPaymentEntry.id, withJobUid({
                 entry_date: date,
                 description: `Payment - ${uniqueChallan} | ${vehicleNo}`,
-                debit: 0,
-                credit: paymentAmount,
+                ...ledgerCredit(paymentAmount),
                 reference_type: 'invoice',
                 reference_id: invoiceId,
-                invoice_no: invoiceNo,
+                invoice_no: finalInvoiceNo,
                 challan_no: challanNo || undefined,
                 vehicle_no: vehicleNo || undefined,
-              });
+              }, visitUid));
               
               console.log('✅ Updated payment ledger entry:', paymentAmount);
               
@@ -498,19 +655,18 @@ const InvoiceStep = ({ job, onUpdate }) => {
               });
             } else {
               // Create new payment entry
-              const paymentLedgerEntry = await dbOperations.insert('customer_ledger_entries', {
+              const paymentLedgerEntry = await dbOperations.insert('customer_ledger_entries', withJobUid({
                 customer_id: customerId,
                 entry_date: date,
                 type: 'payment',
                 description: `Payment - ${uniqueChallan} | ${vehicleNo}`,
-                debit: 0,
-                credit: paymentAmount,
+                ...ledgerCredit(paymentAmount),
                 reference_type: 'invoice',
                 reference_id: invoiceId,
-                invoice_no: invoiceNo,
+                invoice_no: finalInvoiceNo,
                 challan_no: challanNo || undefined,
                 vehicle_no: vehicleNo || undefined,
-              });
+              }, visitUid));
               
               console.log('✅ Created payment ledger entry:', paymentAmount);
               
@@ -520,7 +676,7 @@ const InvoiceStep = ({ job, onUpdate }) => {
           }
           
           // Save ledger entries to backend
-          if (window.electron?.fs?.writeFile) {
+          if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
             try {
               const allLedgerEntries = await dbOperations.getAll('customer_ledger_entries');
               await window.electron.fs.writeFile(
@@ -555,7 +711,7 @@ const InvoiceStep = ({ job, onUpdate }) => {
           toast.success('New customer created: ' + customer);
           
           // Save customers to backend
-          if (window.electron?.fs?.writeFile) {
+          if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
             try {
               const allCustomers = await dbOperations.getAll('customers');
               await window.electron.fs.writeFile(
@@ -572,7 +728,8 @@ const InvoiceStep = ({ job, onUpdate }) => {
         }
       }
 
-      await loadRecords();
+      broadcastDataChange('invoices', 'updated', { id: invoiceData?.id || finalInvoiceNo });
+      await loadRecords({ forceRefresh: true });
     } catch (e) {
       console.error(e);
       toast.error('Failed to save invoice');
@@ -583,13 +740,25 @@ const InvoiceStep = ({ job, onUpdate }) => {
   const [filteredRecords, setFilteredRecords] = useState([]);
   const [deleteConfirmId, setDeleteConfirmId] = useState(null);
   const [jobCtx, setJobCtx] = useState({ vehicleNo: "", partyName: "", contactNo: "" });
+  const [currentInvoiceId, setCurrentInvoiceId] = useState(null);
   const [customers, setCustomers] = useState([]);
   const [showCustomerModal, setShowCustomerModal] = useState(false);
   const [isCashReceiptModalOpen, setIsCashReceiptModalOpen] = useState(false);
+  const [invoicePreviewNonce, setInvoicePreviewNonce] = useState(0);
+  const [reloadingList, setReloadingList] = useState(false);
 
   useEffect(() => {
     loadRecords();
     loadCustomers();
+  }, []);
+
+  useEffect(() => {
+    const onSync = (e) => {
+      const ent = e?.detail?.entity;
+      if (ent === 'invoices' || ent === 'invoice') loadRecords({ forceRefresh: false });
+    };
+    window.addEventListener(DATA_SYNC_EVENT, onSync);
+    return () => window.removeEventListener(DATA_SYNC_EVENT, onSync);
   }, []);
 
   const loadCustomers = async () => {
@@ -601,9 +770,9 @@ const InvoiceStep = ({ job, onUpdate }) => {
     }
   };
 
-  const loadRecords = async () => {
+  const loadRecords = async ({ forceRefresh = true } = {}) => {
     try {
-      const data = await dbOperations.getAll('invoices');
+      const data = await dbOperations.getAll('invoices', { forceRefresh });
       const sorted = (data || []).sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
       setRecords(sorted);
       setFilteredRecords(sorted);
@@ -615,7 +784,7 @@ const InvoiceStep = ({ job, onUpdate }) => {
   // Save invoices to backend JSON file
   const saveInvoicesToBackend = async () => {
     try {
-      if (!window.electron?.fs?.writeFile) {
+      if (!(window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         console.log('⚠️ Electron not available - skipping backend save');
         return;
       }
@@ -652,53 +821,89 @@ const InvoiceStep = ({ job, onUpdate }) => {
     setFilteredRecords(records);
   };
 
-  const handleEditRecord = (record) => {
+  const handleEditRecord = async (record) => {
     try {
-      // Load invoice data
-      if (record.customer_id) {
-        setCustomer(record.customer_id);
-        // Find and set customer details
-        const findCustomer = async () => {
-          const customers = await dbOperations.getAll('customers');
-          const cust = customers.find(c => c.id === record.customer_id);
-          if (cust) setSelectedCustomerDetails(cust);
+      let source = record;
+      try {
+        const fresh = record?.id ? await dbOperations.getById('invoices', record.id) : null;
+        if (fresh) source = mergePreferNonEmpty(record, fresh);
+      } catch {
+        /* use list row */
+      }
+
+      const loadedItems = toItemsArray(source.items).map((item) => {
+        const hasSavedMult = item.multiplier != null && item.multiplier !== '';
+        const hasSavedQty =
+          (item.qty != null && item.qty !== '') ||
+          (item.quantity != null && item.quantity !== '');
+        if (hasSavedQty && hasSavedMult) {
+          return {
+            item: item.productName || item.item || item.name || '',
+            cost: item.rate ?? item.cost ?? 0,
+            qty: Math.max(1, parseFloat(item.qty ?? item.quantity) || 1),
+            multiplier: parseFloat(item.multiplier) || 1,
+            category: item.category || '',
+          };
+        }
+        return {
+          item: item.productName || item.item || item.name || '',
+          cost: item.rate ?? item.cost ?? 0,
+          multiplier: item.qty ?? item.multiplier ?? 1,
+          category: item.category || '',
         };
-        findCustomer();
+      });
+
+      // GST preview reads these from localStorage on each render — must hydrate before setState
+      localStorage.setItem('jobSheetEstimate', JSON.stringify(loadedItems));
+      localStorage.setItem('extraWork', JSON.stringify([]));
+
+      if (source.customer_id) {
+        setCustomer(source.customer_id);
+        try {
+          const list = await dbOperations.getAll('customers');
+          const cust = (list || []).find((c) => c.id === source.customer_id);
+          if (cust) setSelectedCustomerDetails(cust);
+        } catch {
+          /* ignore */
+        }
+      } else if (source.party_name || source.customer_name) {
+        setCustomer(source.party_name || source.customer_name);
       }
-      
-      if (record.payment_type) {
-        setPaymentType(record.payment_type);
+
+      if (source.payment_type) setPaymentType(source.payment_type);
+      if (source.gst_type) setGstType(source.gst_type);
+      if (source.discount !== undefined) setDiscount(source.discount);
+      if (source.advance_payment !== undefined) setAdvancePayment(source.advance_payment);
+      const roundVal = source.round_off ?? source.roundoff;
+      if (roundVal !== undefined) setRoundOff(roundVal);
+      if (source.payment_received !== undefined) setPaymentAmount(source.payment_received);
+
+      if (source.invoice_no || source.invoiceNo) {
+        setInvoiceNo(source.invoice_no || source.invoiceNo);
       }
-      if (record.gst_type) {
-        setGstType(record.gst_type);
+      if (source.challan_no || source.challanNo) {
+        setChallanNo(source.challan_no || source.challanNo);
       }
-      if (record.discount !== undefined) {
-        setDiscount(record.discount);
-      }
-      if (record.advance_payment !== undefined) {
-        setAdvancePayment(record.advance_payment);
-      }
-      if (record.roundoff !== undefined) {
-        setRoundOff(record.roundoff);
-      }
-      if (record.payment_received !== undefined) {
-        setPaymentAmount(record.payment_received);
-      }
-      
-      // Set job context
+
+      const uid = ensureJobUid(source);
+      setCurrentInvoiceId(source.id || null);
       const ctx = {
-        vehicleNo: record.vehicle_no,
-        partyName: record.party_name,
-        contactNo: record.contact
+        vehicleNo: source.vehicle_no || source.vehicleNo || '',
+        partyName: source.party_name || source.customer_name || source.partyName || '',
+        contactNo: source.contact || source.phone || source.contact_no || '',
+        job_uid: uid,
+        jobUid: uid,
       };
       localStorage.setItem('jobsContext', JSON.stringify(ctx));
       setJobCtx(ctx);
-      
-      toast.success('Invoice loaded successfully');
+      // Force remount of preview that depends on localStorage line items
+      setInvoicePreviewNonce((n) => n + 1);
+
+      toast.success('GST invoice reloaded — line items applied');
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (error) {
       console.error('Failed to load record:', error);
-      toast.error('Failed to load record');
+      toast.error(error?.message || 'Failed to load record');
     }
   };
 
@@ -734,7 +939,7 @@ const InvoiceStep = ({ job, onUpdate }) => {
           }
           
           // Save ledger to backend
-          if (window.electron?.fs?.writeFile) {
+          if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
             const updatedLedger = await dbOperations.getAll('customer_ledger_entries');
             await window.electron.fs.writeFile(
               'C:/malwa-crm/Data_base/customer/Ledger.json',
@@ -770,7 +975,7 @@ const InvoiceStep = ({ job, onUpdate }) => {
       toast.success('Customer added successfully');
       
       // Save customers to backend
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         try {
           const allCustomers = await dbOperations.getAll('customers');
           await window.electron.fs.writeFile(
@@ -841,7 +1046,7 @@ const InvoiceStep = ({ job, onUpdate }) => {
         await dbOperations.update('customer_ledger_entries', existingPaymentEntry.id, {
           entry_date: entryDate,
           description: `Payment - ${uniqueChallan} | ${vehicleNo}`,
-          credit: newTotalCredit,
+          ...ledgerCredit(newTotalCredit),
         });
         
         console.log('✅ Updated existing payment entry with additional amount:', amount);
@@ -856,8 +1061,7 @@ const InvoiceStep = ({ job, onUpdate }) => {
           entry_date: entryDate,
           type: 'payment',
           description: `Payment - ${uniqueChallan} | ${vehicleNo}`,
-          debit: 0,
-          credit: amount,
+          ...ledgerCredit(amount),
           reference_type: 'invoice',
           reference_id: null, // Will be updated when invoice is saved
           payment_type: receiptData.paymentType,
@@ -874,7 +1078,7 @@ const InvoiceStep = ({ job, onUpdate }) => {
       }
       
       // Save ledger entries to backend
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         try {
           const allLedgerEntries = await dbOperations.getAll('customer_ledger_entries');
           await window.electron.fs.writeFile(
@@ -927,7 +1131,7 @@ const InvoiceStep = ({ job, onUpdate }) => {
       localStorage.setItem('cashReceipts', JSON.stringify(cashReceipts));
       
       // Save cash receipts to backend
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         try {
           const allReceipts = await dbOperations.getAll('cash_receipts');
           await window.electron.fs.writeFile(
@@ -969,6 +1173,8 @@ const InvoiceStep = ({ job, onUpdate }) => {
   };
 
   // Job Sheet data (static)
+  // nonce bumps after Edit so GST preview re-reads hydrated localStorage items
+  void invoicePreviewNonce;
   const jobSheetEstimate = JSON.parse(localStorage.getItem("jobSheetEstimate") || "[]");
   const extraWork = JSON.parse(localStorage.getItem("extraWork") || "[]");
   useEffect(() => {
@@ -980,11 +1186,22 @@ const InvoiceStep = ({ job, onUpdate }) => {
 
   const { getCategoryMultiplier, getMultiplierByWorkType } = useMultiplierStore();
 
+  const hasLineQty = (item) =>
+    (item?.qty != null && item.qty !== '') ||
+    (item?.quantity != null && item.quantity !== '');
+
+  const lineQtyOf = (item) => {
+    if (hasLineQty(item)) return Math.max(1, parseFloat(item.qty ?? item.quantity) || 1);
+    return Math.max(1, parseFloat(item?.multiplier) || 1);
+  };
+
   const calculateTotal = (item) => {
     const cost = parseFloat(item.cost) || 0;
+    // Prefer explicit qty from Job Sheet / Labour Bill carry-forward
+    if (hasLineQty(item)) {
+      return cost * lineQtyOf(item) * (parseFloat(item.multiplier) || 1);
+    }
     let multiplier = 1;
-
-    // Use saved multiplier if available, otherwise calculate from category/workBy
     if (item.multiplier !== undefined && item.multiplier !== null) {
       multiplier = parseFloat(item.multiplier) || 1;
     } else if (item.category) {
@@ -992,7 +1209,6 @@ const InvoiceStep = ({ job, onUpdate }) => {
     } else if (item.workBy) {
       multiplier = getMultiplierByWorkType(item.workBy);
     }
-
     return cost * multiplier;
   };
 
@@ -1026,41 +1242,7 @@ const InvoiceStep = ({ job, onUpdate }) => {
   // Generate Invoice Number
   const generateInvoiceNumber = async () => {
     try {
-      const allInvoices = await dbOperations.getAll('invoices');
-      
-      // Calculate Financial Year
-      const today = new Date();
-      const currentMonth = today.getMonth(); // 0-11
-      const currentYear = today.getFullYear();
-      
-      let fyStart = currentYear;
-      let fyEnd = currentYear + 1;
-      
-      if (currentMonth < 3) { // Jan, Feb, Mar
-        fyStart = currentYear - 1;
-        fyEnd = currentYear;
-      }
-      
-      const fyString = `${fyStart.toString().slice(-2)}-${fyEnd.toString().slice(-2)}`;
-      const prefix = `Mlw/${fyString}/`;
-      
-      // Find last invoice number for this FY
-      const fyInvoices = allInvoices.filter(inv => 
-        inv.invoice_no && inv.invoice_no.startsWith(prefix)
-      );
-      
-      let nextSeq = 1;
-      if (fyInvoices.length > 0) {
-        const maxSeq = fyInvoices.reduce((max, inv) => {
-          const parts = inv.invoice_no.split('/');
-          const seq = parseInt(parts[parts.length - 1]);
-          return !isNaN(seq) && seq > max ? seq : max;
-        }, 0);
-        nextSeq = maxSeq + 1;
-      }
-      
-      const newInvoiceNo = `${prefix}${nextSeq.toString().padStart(3, '0')}`;
-      setInvoiceNo(newInvoiceNo);
+      setInvoiceNo(await generateNextInvoiceNumber());
     } catch (error) {
       console.error("Error generating invoice number:", error);
       // Fallback
@@ -1213,26 +1395,21 @@ const InvoiceStep = ({ job, onUpdate }) => {
     return result.trim() + ' Rupees Only';
   };
   
-  // GST Calculation based on type
-  const gstRate = 18; // Total GST is always 18%
-  const cgstRate = 9;
-  const sgstRate = 9;
-  const igstRate = 18;
-  
-  const gstAmount = (subTotal * gstRate) / 100;
-  const cgstAmount = gstType === "CGST+SGST" ? (subTotal * cgstRate) / 100 : 0;
-  const sgstAmount = gstType === "CGST+SGST" ? (subTotal * sgstRate) / 100 : 0;
-  const igstAmount = gstType === "IGST" ? (subTotal * igstRate) / 100 : 0;
-  
-  const grandTotal = subTotal + gstAmount;
-  const totalAfterDiscount = grandTotal - discount;
-  const totalWithRoundOff = totalAfterDiscount + parseFloat(roundOff || 0);
-  const finalTotal = totalWithRoundOff; // Grand Total (before advance payment)
+  const {
+    taxable: taxableAmount,
+    cgst: cgstAmount,
+    sgst: sgstAmount,
+    igst: igstAmount,
+    total: finalTotal, // Grand Total (before advance payment)
+  } = computeInvoiceTotals({ subtotal: subTotal, discount, roundOff, gstType });
   const balanceDue = finalTotal - advancePayment; // Balance after advance payment
 
   return (
     <div className="space-y-4 p-4">
-      <h3 className="text-xl font-bold">Invoice</h3>
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="text-xl font-bold">Invoice</h3>
+        <DevJobUidChip jobUid={getJobUid(jobCtx)} recordId={currentInvoiceId} label="inv" />
+      </div>
       {(jobCtx.vehicleNo || jobCtx.partyName) && (
         <div className="border rounded-lg p-3 bg-gray-50">
           <div className="text-sm">Vehicle: <span className="font-semibold">{jobCtx.vehicleNo}</span></div>
@@ -1376,6 +1553,7 @@ const InvoiceStep = ({ job, onUpdate }) => {
         </div>
 
         {/* Invoice Body */}
+        <FitZoomPane>
         <div id="invoice-body" className="bg-white -mx-4 md:-mx-6 lg:-mx-8">
           {/* Header Section */}
           <div className="mb-6 px-4 md:px-6 lg:px-8">
@@ -1437,48 +1615,24 @@ const InvoiceStep = ({ job, onUpdate }) => {
               </tr>
             </thead>
             <tbody>
-              {jobSheetEstimate.map((item, idx) => {
-                // Use saved multiplier if available, otherwise calculate from category/workBy
-                let multiplier = 1;
-                if (item.multiplier !== undefined && item.multiplier !== null) {
-                  multiplier = parseFloat(item.multiplier) || 1;
-                } else if (item.category) {
-                  multiplier = getCategoryMultiplier(item.category.trim());
-                } else if (item.workBy) {
-                  multiplier = getMultiplierByWorkType(item.workBy);
-                }
-                
-                return (
+              {jobSheetEstimate.map((item, idx) => (
                   <tr key={`est-${idx}`} className="border-b">
                     <td className="p-2 border text-center">{idx + 1}</td>
                     <td className="p-2 border">{item.item}</td>
                     <td className="p-2 border text-right">{item.cost}</td>
-                    <td className="p-2 border text-center">{multiplier}</td>
+                    <td className="p-2 border text-center">{lineQtyOf(item)}</td>
                     <td className="p-2 border text-right">{calculateTotal(item).toFixed(2)}</td>
                   </tr>
-                );
-              })}
-              {extraWork.map((item, idx) => {
-                // Use saved multiplier if available, otherwise calculate from category/workBy
-                let multiplier = 1;
-                if (item.multiplier !== undefined && item.multiplier !== null) {
-                  multiplier = parseFloat(item.multiplier) || 1;
-                } else if (item.category) {
-                  multiplier = getCategoryMultiplier(item.category.trim());
-                } else if (item.workBy) {
-                  multiplier = getMultiplierByWorkType(item.workBy);
-                }
-                
-                return (
+              ))}
+              {extraWork.map((item, idx) => (
                   <tr key={`extra-${idx}`} className="border-b">
                     <td className="p-2 border text-center">{jobSheetEstimate.length + idx + 1}</td>
                     <td className="p-2 border">{item.item}</td>
                     <td className="p-2 border text-right">{item.cost}</td>
-                    <td className="p-2 border text-center">{multiplier}</td>
+                    <td className="p-2 border text-center">{lineQtyOf(item)}</td>
                     <td className="p-2 border text-right">{calculateTotal(item).toFixed(2)}</td>
                   </tr>
-                );
-              })}
+              ))}
             </tbody>
           </table>
 
@@ -1520,6 +1674,14 @@ const InvoiceStep = ({ job, onUpdate }) => {
                   <span>Subtotal:</span>
                   <span>₹{subTotal.toFixed(2)}</span>
                 </div>
+                <div className="flex justify-between border-b py-1">
+                  <span>Discount:</span>
+                  <span>₹{discount.toFixed(2)}</span>
+                </div>
+                <div className="flex justify-between border-b py-1 font-semibold">
+                  <span>Taxable Amount:</span>
+                  <span>₹{taxableAmount.toFixed(2)}</span>
+                </div>
                 {gstType === "IGST" ? (
                   <div className="flex justify-between border-b py-1">
                     <span>IGST (18%):</span>
@@ -1537,10 +1699,6 @@ const InvoiceStep = ({ job, onUpdate }) => {
                     </div>
                   </>
                 )}
-                <div className="flex justify-between border-b py-1">
-                  <span>Discount:</span>
-                  <span>₹{discount.toFixed(2)}</span>
-                </div>
                 <div className="flex justify-between border-b py-1">
                   <span>Round Off:</span>
                   <span>₹{parseFloat(roundOff || 0).toFixed(2)}</span>
@@ -1573,6 +1731,7 @@ const InvoiceStep = ({ job, onUpdate }) => {
           )}
           </div>
         </div>
+        </FitZoomPane>
 
         {/* Buttons */}
         <div className="flex flex-wrap gap-4 mt-4">
@@ -1588,10 +1747,61 @@ const InvoiceStep = ({ job, onUpdate }) => {
             <Save className="h-4 w-4 mr-2" /> Save Invoice (Ledger)
           </Button>
 
+          <SendForApprovalButton
+            buildPayload={() => ({
+              request_type: 'invoice_making',
+              vehicle_no: jobCtx.vehicleNo,
+              party_name: jobCtx.partyName,
+              amount: finalTotal,
+              reference_type: 'invoices',
+              reference_id: invoiceData?.id || null,
+              message: `Invoice making approval.\nVehicle: ${jobCtx.vehicleNo || '—'}\nParty: ${jobCtx.partyName || '—'}\nGrand total: ₹${Number(finalTotal || 0).toFixed(2)}`,
+            })}
+          />
+
+          <Button
+            onClick={handleSendWhatsApp}
+            disabled={!toWaPhone(getInvoicePhone())}
+            title={
+              toWaPhone(getInvoicePhone())
+                ? 'Save PDF + send WhatsApp text with download link'
+                : 'Customer mobile number missing'
+            }
+            className="!bg-[#25D366] hover:!bg-[#128C7E] !text-white !border-transparent focus:!ring-green-300"
+          >
+            <svg viewBox="0 0 24 24" className="h-4 w-4 mr-2" fill="currentColor" aria-hidden="true">
+              <path d="M20.52 3.48A11.86 11.86 0 0 0 12.06 0C5.5 0 .16 5.33.16 11.89c0 2.1.55 4.14 1.6 5.95L0 24l6.3-1.65a11.9 11.9 0 0 0 5.76 1.47h.01c6.56 0 11.9-5.34 11.9-11.9 0-3.18-1.24-6.16-3.45-8.44zM12.07 21.3h-.01a9.4 9.4 0 0 1-4.79-1.31l-.34-.2-3.74.98 1-3.64-.22-.37a9.36 9.36 0 0 1-1.44-5.0C2.53 6.64 6.8 2.38 12.07 2.38c2.5 0 4.85.97 6.62 2.75a9.3 9.3 0 0 1 2.74 6.61c0 5.26-4.28 9.56-9.36 9.56zm5.32-7.15c-.29-.15-1.72-.85-1.99-.94-.27-.1-.46-.15-.66.14-.19.29-.76.94-.93 1.13-.17.2-.34.22-.63.07-.29-.15-1.22-.45-2.33-1.43-.86-.77-1.44-1.71-1.61-2-.17-.29-.02-.45.13-.59.13-.13.29-.34.44-.51.15-.17.19-.29.29-.48.1-.2.05-.36-.02-.51-.07-.15-.66-1.59-.9-2.18-.24-.57-.48-.49-.66-.5h-.56c-.2 0-.51.07-.78.36-.27.29-1.02 1-1.02 2.43s1.05 2.82 1.19 3.01c.15.2 2.06 3.15 5 4.42.7.3 1.24.48 1.67.62.7.22 1.34.19 1.84.12.56-.08 1.72-.7 1.96-1.38.24-.68.24-1.26.17-1.38-.07-.12-.27-.19-.56-.34z" />
+            </svg>
+            Send
+          </Button>
         </div>
       </Card>
 
-      <JobSearchBar onSearch={handleSearch} onReset={handleReset} />
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="flex-1 min-w-[200px]">
+          <JobSearchBar onSearch={handleSearch} onReset={handleReset} />
+        </div>
+        <Button
+          type="button"
+          variant="secondary"
+          disabled={reloadingList}
+          onClick={async () => {
+            setReloadingList(true);
+            try {
+              await loadRecords({ forceRefresh: true });
+              toast.success('GST invoice list reloaded from server');
+            } catch (err) {
+              toast.error(err?.message || 'Reload failed');
+            } finally {
+              setReloadingList(false);
+            }
+          }}
+          title="Force refresh GST invoices from MySQL"
+        >
+          <RefreshCw className={`h-4 w-4 mr-1 ${reloadingList ? 'animate-spin' : ''}`} />
+          Reload
+        </Button>
+      </div>
 
       <JobReportList
         records={filteredRecords}

@@ -2,7 +2,7 @@
 from sqlalchemy import text, inspect
 
 from app.db.session import engine, Base
-from app.db import models, models_extra, models_jobflow, registry  # noqa: F401
+from app.db import models, models_extra, models_jobflow, models_module_lists, registry  # noqa: F401
 
 
 def main():

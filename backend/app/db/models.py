@@ -78,6 +78,7 @@ class Customer(Base, TimestampMixin):
     vehicles: Mapped[Optional[dict | list]] = mapped_column(JSON, nullable=True)
     documents: Mapped[Optional[dict | list]] = mapped_column(JSON, nullable=True)
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    source: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     convertedAt: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     convertedFrom: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 

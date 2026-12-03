@@ -5,6 +5,10 @@ import Button from '@/components/ui/Button';
 import { Calendar, FileDown } from 'lucide-react';
 import { dbOperations } from '@/lib/db';
 import { subscribeToEntities } from '@/utils/dataSync';
+import { normalizeLedgerEntries, ledgerDebit, ledgerCredit } from '@/utils/ledgerAmounts';
+import useBackgroundRefresh from '@/hooks/useBackgroundRefresh';
+import DevJobUidChip from '@/components/DevJobUidChip';
+import { getJobUid } from '@/utils/jobUid';
 
 const PAYMENT_MODE_LABELS = {
   cash: 'Cash',
@@ -50,33 +54,17 @@ const LabourLedgerView = () => {
     }
   }, [selectedEmployeeId, dateFilter]);
 
-  // Auto-refresh when page becomes visible or focused
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (!document.hidden && selectedEmployeeId) {
-        fetchLedgerEntries();
-      }
-    };
-
-    const handleFocus = () => {
-      if (selectedEmployeeId) {
-        fetchLedgerEntries();
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', handleFocus);
-
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', handleFocus);
-    };
-  }, [selectedEmployeeId, dateFilter]);
+  // Alt-tab back → silent revalidate, at most once a minute (no spinner, no blank).
+  // Arrow wrapper: fetchLedgerEntries is a const declared further down (TDZ at render time)
+  useBackgroundRefresh(() => fetchLedgerEntries(), {
+    enabled: Boolean(selectedEmployeeId),
+    deps: [selectedEmployeeId, dateFilter],
+  });
 
   // Listen for voucher and labour changes from other modules
   useEffect(() => {
     const unsubscribe = subscribeToEntities(
-      ['voucher', 'labour_payment', 'labour_attendance'],
+      ['voucher', 'labour_payment', 'labour_attendance', 'labour_ledger_entries'],
       ({ entity, action, data }) => {
         console.log(`[LabourLedgerView] Event received: ${entity} ${action}`, data);
         // Refresh if change affects current employee
@@ -91,22 +79,13 @@ const LabourLedgerView = () => {
     return () => unsubscribe();
   }, [selectedEmployeeId]);
 
-  // Add polling for real-time updates every 5 seconds
-  useEffect(() => {
-    if (!selectedEmployeeId) return;
-
-    const pollInterval = setInterval(() => {
-      fetchLedgerEntries();
-    }, 5000);
-
-    return () => clearInterval(pollInterval);
-  }, [selectedEmployeeId, dateFilter]);
-
-  const fetchLedgerEntries = async () => {
+  const fetchLedgerEntries = async (silent = false) => {
     try {
       const [allEntries, allVouchers] = await Promise.all([
-        dbOperations.getAll('labour_ledger_entries'),
-        dbOperations.getAll('vouchers'),
+        silent
+          ? dbOperations.getAll('labour_ledger_entries', { skipRefresh: true })
+          : dbOperations.refreshFromApi('labour_ledger_entries'),
+        dbOperations.getAll('vouchers', { skipRefresh: true }),
       ]);
       const voucherModeMap = {};
 
@@ -117,9 +96,9 @@ const LabourLedgerView = () => {
         }
       });
 
-      const filtered = allEntries
+      const filtered = normalizeLedgerEntries(allEntries)
         .filter(e => 
-          e.labour_id === selectedEmployeeId &&
+          String(e.labour_id || '') === String(selectedEmployeeId) &&
           e.entry_date >= dateFilter.from &&
           e.entry_date <= dateFilter.to
         )
@@ -140,7 +119,7 @@ const LabourLedgerView = () => {
   const calculateRunningBalance = () => {
     let balance = 0;
     return ledgerEntries.map(entry => {
-      balance += (parseFloat(entry.credit_amount) || 0) - (parseFloat(entry.debit_amount) || 0);
+      balance += ledgerCredit(entry) - ledgerDebit(entry);
       return { ...entry, balance };
     });
   };
@@ -148,8 +127,8 @@ const LabourLedgerView = () => {
   const entriesWithBalance = calculateRunningBalance();
   
   const totals = ledgerEntries.reduce((acc, entry) => ({
-    debit: acc.debit + (parseFloat(entry.debit_amount) || 0),
-    credit: acc.credit + (parseFloat(entry.credit_amount) || 0),
+    debit: acc.debit + ledgerDebit(entry),
+    credit: acc.credit + ledgerCredit(entry),
   }), { debit: 0, credit: 0 });
 
   const finalBalance = totals.credit - totals.debit;
@@ -277,6 +256,7 @@ const LabourLedgerView = () => {
                               {entry.notes}
                             </span>
                           )}
+                          <DevJobUidChip jobUid={getJobUid(entry)} recordId={entry.reference_id} label="ref" />
                         </td>
                         <td className="px-2 py-1">
                           <span className={`px-2 py-1 text-xs rounded-full ${
@@ -289,10 +269,10 @@ const LabourLedgerView = () => {
                           </span>
                         </td>
                         <td className="px-2 py-1 text-right text-green-600 dark:text-green-400 font-semibold">
-                          {entry.debit_amount > 0 ? parseFloat(entry.debit_amount).toLocaleString('en-IN', { minimumFractionDigits: 2 }) : '-'}
+                          {ledgerDebit(entry) > 0 ? ledgerDebit(entry).toLocaleString('en-IN', { minimumFractionDigits: 2 }) : '-'}
                         </td>
                         <td className="px-2 py-1 text-right text-red-600 dark:text-red-400 font-semibold">
-                          {entry.credit_amount > 0 ? parseFloat(entry.credit_amount).toLocaleString('en-IN', { minimumFractionDigits: 2 }) : '-'}
+                          {ledgerCredit(entry) > 0 ? ledgerCredit(entry).toLocaleString('en-IN', { minimumFractionDigits: 2 }) : '-'}
                         </td>
                         <td className={`px-3 py-2 text-right font-bold ${
                           entry.balance >= 0 ? 'text-blue-600 dark:text-blue-400' : 'text-orange-600 dark:text-orange-400'

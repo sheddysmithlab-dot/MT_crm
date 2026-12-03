@@ -291,7 +291,7 @@ const SupplierDetailsTab = () => {
       v.supplier_type?.toLowerCase().includes(searchTerm.toLowerCase())
   );
 
-  if (loading) {
+  if (loading && !(suppliers || []).length) {
     return (
       <Card>
         <div className="flex items-center justify-center py-4">

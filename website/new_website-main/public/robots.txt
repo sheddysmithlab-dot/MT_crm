@@ -1,0 +1,37 @@
+# Malwa Trolley — https://www.malwatrolley.com
+User-agent: *
+Allow: /
+Disallow: /admin/
+Disallow: /api/
+Disallow: /lead-api.php
+Disallow: /lead-api-config.php
+
+# Google
+User-agent: Googlebot
+Allow: /
+
+User-agent: Googlebot-Image
+Allow: /
+
+# Bing
+User-agent: Bingbot
+Allow: /
+
+# AI / discovery crawlers (public marketing pages only)
+User-agent: GPTBot
+Allow: /
+
+User-agent: ChatGPT-User
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+Sitemap: https://www.malwatrolley.com/sitemap.xml
+Host: https://www.malwatrolley.com
+
+# Optional AI discovery file
+# https://www.malwatrolley.com/llms.txt

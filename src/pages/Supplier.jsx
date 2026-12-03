@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import TabbedPage from '@/components/TabbedPage';
 import SupplierDetailsTab from './supplier/SupplierDetailsTab';
 import SupplierLedgerTab from './supplier/SupplierLedgerTab';
+import { createWhatsAppDataTab } from './whatsapp/WhatsAppDataTab';
 import useSupplierStore from '@/store/supplierStore';
 import Button from '@/components/ui/Button';
 import Modal from '@/components/ui/Modal';
@@ -200,9 +201,12 @@ const SupplierForm = ({ supplier, onSave, onCancel }) => {
   );
 };
 
+const SupplierWhatsAppDataTab = createWhatsAppDataTab('Supplier', 'Supplier');
+
 const tabs = [
   { id: 'details', label: 'Supplier Details', component: SupplierDetailsTab },
   { id: 'ledger', label: 'Supplier Ledger', component: SupplierLedgerTab },
+  { id: 'whatsapp-data', label: 'Source Data', component: SupplierWhatsAppDataTab },
 ];
 
 const Supplier = () => {

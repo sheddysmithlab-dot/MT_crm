@@ -8,6 +8,7 @@ import { toast } from 'sonner';
 import { Edit, Trash2, Download, Search } from 'lucide-react';
 import { dbOperations } from '@/lib/db';
 import { validatePhoneInput, validateGSTInput, handlePaymentFocus, handlePaymentBlur, validateDecimalInput } from '@/utils/inputValidation';
+import { vendorAccountBalance } from '@/utils/vendorLedgerBalance';
 
 const VendorForm = ({ vendor, onSave, onCancel }) => {
   const [formData, setFormData] = useState(
@@ -219,24 +220,20 @@ const VendorDetailsTab = () => {
       if (!vendors || vendors.length === 0) return;
       
       try {
-        const allLedger = await dbOperations.getAll('vendor_ledger_entries');
+        const allLedger = await dbOperations.refreshFromApi('vendor_ledger_entries').catch(() =>
+          dbOperations.getAll('vendor_ledger_entries')
+        );
 
         const balances = {};
 
         vendors.forEach(vendor => {
-          const openingBalance = parseFloat(vendor.opening_balance) || 0;
-
-          // All amounts (work done = credit, payments/returns = debit) live in
-          // vendor_ledger_entries. Voucher payments are already stored here as
-          // debit entries, so they must NOT be subtracted again separately.
-          const vendorLedger = allLedger.filter(e => e.vendor_id === vendor.id);
-          const totalCredit = vendorLedger.reduce((sum, e) => sum + (parseFloat(e.credit_amount) || 0), 0);
-          const totalDebit = vendorLedger.reduce((sum, e) => sum + (parseFloat(e.debit_amount) || 0), 0);
-
-          // Net Balance = Opening + Credits - Debits
-          // Positive = We owe vendor (Payable), Negative = Vendor owes us (Receivable)
-          const netBalance = openingBalance + totalCredit - totalDebit;
-          balances[vendor.id] = netBalance;
+          // Same payable formula as Vendor Ledger (opening + credit - debit).
+          // Opening-mirror rows are not counted twice. Voucher payments already
+          // live in vendor_ledger_entries, so they are not subtracted again.
+          const vendorLedger = allLedger.filter(
+            (e) => String(e.vendor_id || '') === String(vendor.id)
+          );
+          balances[vendor.id] = vendorAccountBalance(vendor.opening_balance, vendorLedger);
         });
         
         setVendorBalances(balances);
@@ -319,7 +316,7 @@ const VendorDetailsTab = () => {
       v.vendor_type?.toLowerCase().includes(searchTerm.toLowerCase())
   );
 
-  if (loading) {
+  if (loading && !(vendors || []).length) {
     return (
       <Card>
         <div className="flex items-center justify-center py-4">

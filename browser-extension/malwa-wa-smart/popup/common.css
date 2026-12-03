@@ -1,0 +1,142 @@
+:root {
+  --red: #c8102e;
+  --red-dark: #9e0c24;
+  --green: #16a34a;
+  --amber: #d97706;
+  --gray-50: #f9fafb;
+  --gray-100: #f3f4f6;
+  --gray-200: #e5e7eb;
+  --gray-400: #9ca3af;
+  --gray-600: #4b5563;
+  --gray-800: #1f2937;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+  color: var(--gray-800);
+  background: var(--gray-50);
+}
+
+h1, h2, h3 { margin: 0; }
+
+.brand-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  background: linear-gradient(90deg, var(--red), var(--red-dark));
+  color: #fff;
+}
+.brand-bar img { width: 26px; height: 26px; border-radius: 6px; background: #fff; }
+.brand-bar .title { font-weight: 700; font-size: 14px; }
+.brand-bar .sub { font-size: 11px; opacity: 0.85; }
+
+.card {
+  background: #fff;
+  border: 1px solid var(--gray-200);
+  border-radius: 10px;
+  padding: 12px;
+  margin: 10px 12px;
+}
+.card h3 { font-size: 13px; margin-bottom: 8px; }
+
+.row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.row + .row { margin-top: 6px; }
+.muted { color: var(--gray-600); font-size: 12px; }
+.small { font-size: 11px; }
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--gray-100);
+  color: var(--gray-600);
+}
+.badge .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--gray-400); }
+.badge.ok { background: #dcfce7; color: #166534; }
+.badge.ok .dot { background: var(--green); }
+.badge.warn { background: #fef3c7; color: #92400e; }
+.badge.warn .dot { background: var(--amber); }
+.badge.err { background: #fee2e2; color: #991b1b; }
+.badge.err .dot { background: var(--red); }
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--gray-200);
+  background: #fff;
+  color: var(--gray-800);
+  font-weight: 600;
+  font-size: 12px;
+  cursor: pointer;
+}
+.btn:hover { background: var(--gray-100); }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn.primary { background: var(--red); border-color: var(--red); color: #fff; }
+.btn.primary:hover { background: var(--red-dark); }
+.btn.success { background: var(--green); border-color: var(--green); color: #fff; }
+.btn.block { width: 100%; }
+
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+
+.stat {
+  background: var(--gray-50);
+  border: 1px solid var(--gray-200);
+  border-radius: 8px;
+  padding: 6px;
+  text-align: center;
+}
+.stat .n { font-size: 16px; font-weight: 800; }
+.stat .l { font-size: 10px; color: var(--gray-600); text-transform: uppercase; letter-spacing: 0.02em; }
+
+.alert {
+  margin: 10px 12px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fde68a;
+}
+.alert.err { background: #fee2e2; color: #991b1b; border-color: #fecaca; }
+.hidden { display: none !important; }
+
+label.field { display: block; margin-bottom: 10px; }
+label.field > span { display: block; font-weight: 600; margin-bottom: 4px; }
+input[type="text"], input[type="password"], input[type="number"], input[type="time"], select, textarea {
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--gray-200);
+  border-radius: 7px;
+  font: inherit;
+  background: #fff;
+}
+textarea { min-height: 60px; resize: vertical; }
+.check { display: flex; align-items: center; gap: 8px; margin: 6px 0; cursor: pointer; }
+.check input { width: 15px; height: 15px; accent-color: var(--red); }
+
+.switch { position: relative; display: inline-block; width: 38px; height: 22px; }
+.switch input { opacity: 0; width: 0; height: 0; }
+.switch .slider {
+  position: absolute; inset: 0; cursor: pointer; border-radius: 22px;
+  background: var(--gray-400); transition: 0.15s;
+}
+.switch .slider::before {
+  content: ""; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px;
+  background: #fff; border-radius: 50%; transition: 0.15s;
+}
+.switch input:checked + .slider { background: var(--green); }
+.switch input:checked + .slider::before { transform: translateX(16px); }

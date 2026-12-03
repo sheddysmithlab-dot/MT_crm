@@ -2,35 +2,9 @@ import cachedDb from '@/utils/cachedDbOperations';
 const dbOperations = cachedDb;
 import { PERMISSION_CATALOG, ROLE_PRESETS } from './permissionCatalog';
 
-// ===== ROLE-BASED PERMISSION SYSTEM =====
-// Load roles from file system
-let rolesCache = null;
-let rolesCacheTime = 0;
-const CACHE_TTL = 60000; // 1 minute
-
 const loadRolesFromFile = async () => {
-  // Check cache first
-  if (rolesCache && (Date.now() - rolesCacheTime) < CACHE_TTL) {
-    return rolesCache;
-  }
-
-  try {
-    const rolesPath = 'C:/malwa-crm/Data_base/settings/User_Management/roles.json';
-    
-    if (window.electron?.cache?.readFile) {
-      const rolesData = await window.electron.cache.readFile(rolesPath);
-      rolesCache = JSON.parse(rolesData);
-      rolesCacheTime = Date.now();
-      return rolesCache;
-    }
-    
-    // Fallback to default role presets if file system unavailable
-    console.warn('⚠️ [PERMISSIONS] File system unavailable, using default role presets');
-    return null;
-  } catch (error) {
-    console.error('❌ [PERMISSIONS] Error loading roles.json:', error);
-    return null;
-  }
+  // Old CRM roles.json on C:/malwa-crm is not used.
+  return null;
 };
 
 // Permission Check Functions (ROLE-BASED)
@@ -173,9 +147,53 @@ export const getUserPermissions = async (userId) => {
         console.warn('⚠️ [PERMISSIONS] Failed to update profile with default role:', updateError);
       }
     }
+
+    if (profile.role === 'Super Admin' || profile.permissions?.[0] === '*') {
+      return ['*'];
+    }
+
+    // Prefer already-materialized permission code list on profile
+    if (Array.isArray(profile.permissions) && profile.permissions.length > 0) {
+      const looksLikeCodes = profile.permissions.every(
+        (p) => typeof p === 'string' && (p === '*' || p.includes('_'))
+      );
+      if (looksLikeCodes) {
+        console.log('✅ [PERMISSIONS] Using profile.permissions codes:', profile.permissions.length);
+        return profile.permissions;
+      }
+    }
+
+    // Live: load from Manage Permissions (crm_roles / crm_permissions)
+    try {
+      const { getAccessForRole } = await import('@/utils/roleModuleAccess');
+      const access = await getAccessForRole({
+        roleId: profile.roleId,
+        roleName: profile.role,
+      });
+      if (access.permissionCodes?.length) {
+        console.log(
+          '✅ [PERMISSIONS] From role DB:',
+          access.from,
+          access.permissionCodes.length
+        );
+        // Cache on profile for faster next load
+        try {
+          await dbOperations.put('profiles', {
+            ...profile,
+            permissions: access.permissionCodes,
+            updated_at: new Date().toISOString(),
+          });
+        } catch {
+          /* ignore */
+        }
+        return access.permissionCodes;
+      }
+    } catch (e) {
+      console.warn('⚠️ [PERMISSIONS] roleModuleAccess failed', e);
+    }
     
-    // ROLE-BASED: Get permissions from role
-    console.log('📌 [PERMISSIONS] Using role-based permissions for role:', profile.role);
+    // ROLE-BASED fallback: legacy file / presets
+    console.log('📌 [PERMISSIONS] Fallback getPermissionsByRole:', profile.role);
     const rolePermissions = await getPermissionsByRole(profile.role);
     console.log('✅ [PERMISSIONS] Role permissions loaded:', rolePermissions.length, 'permissions');
     
@@ -394,6 +412,10 @@ export const getAccessibleRoutes = (userPermissions) => {
   // Check daily tasks module
   if (hasPermission(userPermissions, 'DAILY_TASKS_VIEW')) {
     routes.push('/daily-tasks');
+  }
+
+  if (hasPermission(userPermissions, 'APPROVALS_VIEW')) {
+    routes.push('/approvals');
   }
   
   // Check settings module

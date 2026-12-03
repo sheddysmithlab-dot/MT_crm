@@ -25,6 +25,8 @@ MODULE_STORES: dict[str, list[str]] = {
         "system_logs",
         "backup_history",
         "sync_status",
+        "job_operations_queue",
+        "user_page_visibility",
     ],
     "customer": [
         "customers",
@@ -47,6 +49,18 @@ MODULE_STORES: dict[str, list[str]] = {
         "challans",
         "challan_items",
         "stock_transactions",
+        "work_orders",
+        "work_order_items",
+        "material_plans",
+    ],
+    "om": [
+        "om_recent_jobs",
+        "work_orders",
+        "work_order_items",
+        "incentive_reports",
+        "incentive_report_lines",
+        "incentive_report_updates",
+        "incentive_report_party_dues",
     ],
     "vendors": [
         "vendors",
@@ -89,6 +103,7 @@ MODULE_STORES: dict[str, list[str]] = {
         "ledger_views",
         "purchases",
         "purchase_items",
+        "account_period_locks",
     ],
     "settings": [
         "settings",
@@ -103,6 +118,8 @@ MODULE_STORES: dict[str, list[str]] = {
         "rate_list_memory",
         "sequences",
         "daily_tasks",
+        "approval_requests",
+        "bug_reports",
     ],
     "financial": [
         "payments",
@@ -131,6 +148,14 @@ STORE_FILE_PATHS: dict[str, str] = {
     "challans": "jobs/challan.json",
     "challan_items": "jobs/challan_items.json",
     "stock_transactions": "jobs/stock_transactions.json",
+    "work_orders": "jobs/work_orders.json",
+    "work_order_items": "jobs/work_order_items.json",
+    "material_plans": "jobs/material_plans.json",
+    "om_recent_jobs": "om/om_recent_jobs.json",
+    "incentive_reports": "om/incentive_reports.json",
+    "incentive_report_lines": "om/incentive_report_lines.json",
+    "incentive_report_updates": "om/incentive_report_updates.json",
+    "incentive_report_party_dues": "om/incentive_report_party_dues.json",
     "vendors": "vendors/vendors.json",
     "vendor_ledger_entries": "vendors/vendor_ledger_entries.json",
     "vendor_services": "vendors/vendor_services.json",
@@ -163,6 +188,7 @@ STORE_FILE_PATHS: dict[str, str] = {
     "ledger_views": "accounts/ledger_views.json",
     "purchases": "accounts/purchases.json",
     "purchase_items": "accounts/purchase_items.json",
+    "account_period_locks": "accounts/account_period_locks.json",
     "payments": "financial/payments.json",
     "products": "financial/products.json",
     "users": "settings/User_Management/users.json",
@@ -173,6 +199,7 @@ STORE_FILE_PATHS: dict[str, str] = {
     "rate_list_memory": "settings/Rate_List_Memory/rate_list_memory.json",
     "audit_logs": "settings/Legacy/AuditLogs.json",
     "daily_tasks": "DailyTasks.json",
+    "approval_requests": "approvals/approval_requests.json",
     "syncQueue": "system/syncQueue.json",
     "sync_status": "system/sync_status.json",
     "meta": "meta.json",
@@ -211,6 +238,7 @@ TYPED_STORES = frozenset(
         "inspections",
         "estimates",
         "jobsheets",
+        "material_plans",
         "invoices",
         "challan",
         "challans",
@@ -219,6 +247,50 @@ TYPED_STORES = frozenset(
         "cash_receipts",
         "customer_ledger_entries",
         "daily_tasks",
+        "approval_requests",
+        # module list/form tables (models_module_lists.py)
+        "customer_jobs",
+        "invoice_items",
+        "receipts",
+        "documents",
+        "estimate_items",
+        "jobsheet_items",
+        "challan_items",
+        "stock_transactions",
+        "vendor_ledger_entries",
+        "vendor_services",
+        "service_orders",
+        "vendor_orders",
+        "vendor_invoices",
+        "vendor_invoice_items",
+        "labour_ledger_entries",
+        "labour_attendance",
+        "weekly_balances",
+        "supplier_ledger_entries",
+        "supplier_products",
+        "accounts",
+        "gstledger",
+        "gst_ledger",
+        "purchase_challans",
+        "purchase_challan_items",
+        "sell_challan_items",
+        "purchase_items",
+        "journal_entries",
+        "journal_lines",
+        "gst_accounts",
+        "ledger_views",
+        "payments",
+        "branches",
+        "roles",
+        "permissions",
+        "templates",
+        "taxes",
+        "hsn_codes",
+        "rate_history",
+        "rate_list_memory",
+        "audit_logs",
+        "settings",
+        "account_period_locks",
     }
 )
 
@@ -233,7 +305,12 @@ def all_store_names() -> list[str]:
 
 
 def mysql_table_name(store: str) -> str:
-    # Keep crm_ prefix; normalize aliases
+    # Dexie store name → physical MySQL table (malwa_crm_full_schema.sql)
+    overrides = {
+        "syncQueue": "crm_sync_queue",
+    }
+    if store in overrides:
+        return overrides[store]
     return f"crm_{store}"
 
 

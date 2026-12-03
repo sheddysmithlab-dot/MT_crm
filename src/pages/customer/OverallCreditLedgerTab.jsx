@@ -1,10 +1,11 @@
-import { useMemo, useState } from 'react';
-import { useLiveQuery } from 'dexie-react-hooks';
-import { Download, Search, IndianRupee, X } from 'lucide-react';
-import { db } from '@/db/dexie';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLiveQuery } from '@/hooks/useLiveQuery';
+import { Download, Search, IndianRupee, X, Trash2, AlertTriangle } from 'lucide-react';
 import { dbOperations } from '@/lib/db';
 import Button from '@/components/ui/Button';
 import { toast } from 'sonner';
+import { broadcastDataChange } from '@/utils/dataSync';
+import useDeleteHistoryStore from '@/store/deleteHistoryStore';
 
 const currentYear = new Date().getFullYear();
 
@@ -42,6 +43,125 @@ const getRelationLabel = (yearlyTransaction) => {
   return 'Bad';
 };
 
+const workOf = (entry) =>
+  String(entry?.description || entry?.particulars || entry?.notes || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const CustomerLedgerPopup = ({ row, entries, onClose }) => {
+  const lines = useMemo(() => {
+    const list = (entries || [])
+      .filter((entry) => String(entry.customer_id) === String(row.id))
+      .slice()
+      .sort((a, b) => {
+        const da = String(getEntryDate(a));
+        const db = String(getEntryDate(b));
+        if (da !== db) return da.localeCompare(db);
+        return new Date(a.created_at || 0) - new Date(b.created_at || 0);
+      });
+    let running = toAmount(row.opening);
+    return list.map((entry) => {
+      running += toAmount(entry.debit) - toAmount(entry.credit);
+      return { ...entry, balance: running };
+    }).reverse();
+  }, [row, entries]);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3 sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl dark:bg-dark-card"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3 border-b border-gray-200 px-4 py-3 dark:border-gray-700">
+          <div className="min-w-0">
+            <h2 className="truncate text-lg font-bold text-gray-900 dark:text-white">{row.name}</h2>
+            <p className="text-xs text-gray-500 dark:text-gray-400">
+              {[row.company !== '-' ? row.company : null, row.phone !== '-' ? row.phone : null]
+                .filter(Boolean)
+                .join(' · ') || 'Customer Ledger'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg p-1.5 text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-800"
+            aria-label="Close"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 border-b border-gray-100 px-4 py-3 sm:grid-cols-4 dark:border-gray-800">
+          <div>
+            <p className="text-[11px] text-gray-500">Opening</p>
+            <p className="text-sm font-semibold">₹ {formatAmount(row.opening)}</p>
+          </div>
+          <div>
+            <p className="text-[11px] text-gray-500">Debit</p>
+            <p className="text-sm font-semibold text-red-600">₹ {formatAmount(row.debit)}</p>
+          </div>
+          <div>
+            <p className="text-[11px] text-gray-500">Credit</p>
+            <p className="text-sm font-semibold text-green-600">₹ {formatAmount(row.credit)}</p>
+          </div>
+          <div>
+            <p className="text-[11px] text-gray-500">Net Balance</p>
+            <p className={`text-sm font-bold ${row.netBalance > 0 ? 'text-red-600' : row.netBalance < 0 ? 'text-green-600' : ''}`}>
+              ₹ {formatAmount(Math.abs(row.netBalance))}
+              {row.netBalance > 0 ? ' (Dr)' : row.netBalance < 0 ? ' (Cr)' : ''}
+            </p>
+          </div>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-auto">
+          {lines.length === 0 ? (
+            <p className="p-8 text-center text-sm text-gray-500">No ledger entries found.</p>
+          ) : (
+            <table className="w-full text-xs">
+              <thead className="sticky top-0 bg-gray-50 text-left dark:bg-gray-800">
+                <tr>
+                  <th className="px-3 py-2">Date</th>
+                  <th className="px-3 py-2">Vehicle No</th>
+                  <th className="px-3 py-2">Type</th>
+                  <th className="px-3 py-2">Challan / Receipt</th>
+                  <th className="px-3 py-2">Work</th>
+                  <th className="px-3 py-2 text-right">Debit</th>
+                  <th className="px-3 py-2 text-right">Credit</th>
+                  <th className="px-3 py-2 text-right">Balance</th>
+                </tr>
+              </thead>
+              <tbody>
+                {lines.map((entry) => (
+                  <tr key={entry.id} className="border-t border-gray-100 dark:border-gray-800">
+                    <td className="whitespace-nowrap px-3 py-1.5">{formatDate(getEntryDate(entry))}</td>
+                    <td className="px-3 py-1.5 font-medium">{entry.vehicle_no || '-'}</td>
+                    <td className="px-3 py-1.5">{entry.type || entry.reference_type || 'Entry'}</td>
+                    <td className="px-3 py-1.5">{entry.challan_no || entry.ref_no || entry.reference_id || '-'}</td>
+                    <td className="max-w-[220px] px-3 py-1.5">{workOf(entry) || '-'}</td>
+                    <td className="px-3 py-1.5 text-right text-red-600">
+                      {toAmount(entry.debit) > 0 ? `₹ ${formatAmount(entry.debit)}` : '-'}
+                    </td>
+                    <td className="px-3 py-1.5 text-right text-green-600">
+                      {toAmount(entry.credit) > 0 ? `₹ ${formatAmount(entry.credit)}` : '-'}
+                    </td>
+                    <td className={`px-3 py-1.5 text-right font-semibold ${entry.balance > 0 ? 'text-red-600' : entry.balance < 0 ? 'text-green-600' : ''}`}>
+                      ₹ {formatAmount(Math.abs(entry.balance))}
+                      {entry.balance > 0 ? ' Dr' : entry.balance < 0 ? ' Cr' : ''}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
 const PAYMENT_MODES = ['Cash', 'Cheque', 'NEFT', 'UPI', 'Bank Transfer', 'Other'];
 
 const SettlementModal = ({ row, onClose, onSuccess }) => {
@@ -55,18 +175,28 @@ const SettlementModal = ({ row, onClose, onSuccess }) => {
   const [saving, setSaving] = useState(false);
 
   const netBalance = toAmount(row?.netBalance);
-  const enteredAmount = parseFloat(form.amount) || 0;
-  const remaining = netBalance - enteredAmount;
+  const enteredAmount = parseFloat(form.amount);
+  const signedEntered = Number.isFinite(enteredAmount) ? enteredAmount : 0;
+  const remaining = netBalance - signedEntered;
 
   const handleChange = (field) => (e) => {
     setForm((prev) => ({ ...prev, [field]: e.target.value }));
   };
 
+  const makeSettlementId = () => {
+    // Must fit crm_customer_ledger_entries.id VARCHAR(36) — long settle_* ids truncate & collide.
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+    return `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`.slice(0, 36);
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (saving) return;
     const amount = parseFloat(form.amount);
-    if (!amount || amount <= 0) {
-      toast.error('Please enter a valid payment amount');
+    if (!Number.isFinite(amount) || amount === 0) {
+      toast.error('Enter a non-zero settlement amount (negative allowed to null credit)');
       return;
     }
     if (!form.date) {
@@ -76,22 +206,28 @@ const SettlementModal = ({ row, onClose, onSuccess }) => {
 
     setSaving(true);
     try {
-      const entryId = `settle_${row.id}_${Date.now()}`;
-      const description = `Settlement - ${form.paymentMode}${form.remarks ? ` | ${form.remarks}` : ''}`;
+      const entryId = makeSettlementId();
+      const absAmount = Math.abs(amount);
+      // Positive → customer payment (credit). Negative → adjustment debit to null excess credit.
+      const isCreditPayment = amount > 0;
+      const description = isCreditPayment
+        ? `Settlement - ${form.paymentMode}${form.remarks ? ` | ${form.remarks}` : ''}`
+        : `Settlement adjust (-) - ${form.paymentMode}${form.remarks ? ` | ${form.remarks}` : ''}`;
 
       await dbOperations.insert('customer_ledger_entries', {
         id: entryId,
         customer_id: String(row.id),
         entry_date: form.date,
-        debit: 0,
-        credit: amount,
+        debit: isCreditPayment ? 0 : absAmount,
+        credit: isCreditPayment ? absAmount : 0,
         type: 'payment',
         reference_type: 'settlement',
         description,
+        payment_mode: form.paymentMode,
         created_at: new Date().toISOString(),
       });
 
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         const updatedLedger = await dbOperations.getAll('customer_ledger_entries');
         await window.electron.fs.writeFile(
           'C:/malwa-crm/Data_base/customer/Ledger.json',
@@ -99,7 +235,11 @@ const SettlementModal = ({ row, onClose, onSuccess }) => {
         );
       }
 
-      toast.success(`Payment of ₹${formatAmount(amount)} recorded for ${row.name}`);
+      toast.success(
+        isCreditPayment
+          ? `Payment of ₹${formatAmount(absAmount)} recorded for ${row.name}`
+          : `Adjustment −₹${formatAmount(absAmount)} recorded for ${row.name}`
+      );
       onSuccess();
       onClose();
     } catch (error) {
@@ -171,7 +311,6 @@ const SettlementModal = ({ row, onClose, onSuccess }) => {
               <span className="text-xl font-bold text-gray-500">₹</span>
               <input
                 type="number"
-                min="0.01"
                 step="0.01"
                 value={form.amount}
                 onChange={handleChange('amount')}
@@ -181,25 +320,28 @@ const SettlementModal = ({ row, onClose, onSuccess }) => {
                 required
               />
             </div>
-            {netBalance > 0 && (
+            <p className="mt-1 text-[10px] text-gray-500 dark:text-gray-400">
+              + payment (credit) · − adjust to null credit balance
+            </p>
+            {Math.abs(netBalance) > 0.009 && (
               <button
                 type="button"
                 onClick={() => setForm((prev) => ({ ...prev, amount: netBalance.toFixed(2) }))}
                 className="mt-1 text-[10px] text-brand-red hover:underline font-medium"
               >
-                Use full balance
+                Use full balance ({netBalance > 0 ? '+' : ''}{netBalance.toFixed(2)})
               </button>
             )}
           </div>
         </div>
 
         {/* ── Remaining after settlement ── */}
-        {enteredAmount > 0 && (
+        {Number.isFinite(enteredAmount) && enteredAmount !== 0 && (
           <div className="mx-5 mt-2 flex items-center justify-between rounded-lg bg-gray-100 dark:bg-gray-800 px-4 py-2 text-xs">
             <span className="text-gray-500 dark:text-gray-400">Balance after settlement:</span>
-            <span className={`font-bold ${remaining > 0 ? 'text-red-600' : remaining < 0 ? 'text-orange-500' : 'text-green-600'}`}>
+            <span className={`font-bold ${remaining > 0.009 ? 'text-red-600' : remaining < -0.009 ? 'text-green-600' : 'text-green-600'}`}>
               ₹ {formatAmount(Math.abs(remaining))}
-              {remaining > 0 ? ' (Dr remaining)' : remaining < 0 ? ' (Excess paid)' : ' ✓ Fully settled'}
+              {remaining > 0.009 ? ' (Dr remaining)' : remaining < -0.009 ? ' (Cr remaining)' : ' ✓ Fully settled'}
             </span>
           </div>
         )}
@@ -274,19 +416,245 @@ const SettlementModal = ({ row, onClose, onSuccess }) => {
   );
 };
 
+const DELETE_CONFIRM_WORD = 'DELETE';
+
+const DeleteLedgerModal = ({ rows, ledgerEntries, onClose, onDeleted }) => {
+  const [confirmText, setConfirmText] = useState('');
+  const [deleting, setDeleting] = useState(false);
+  const [progress, setProgress] = useState('');
+  const canDelete = confirmText.trim().toUpperCase() === DELETE_CONFIRM_WORD && !deleting;
+
+  const rowIds = useMemo(() => new Set(rows.map((r) => String(r.id))), [rows]);
+  const cachedEntries = useMemo(
+    () => ledgerEntries.filter((entry) => rowIds.has(String(entry.customer_id))),
+    [ledgerEntries, rowIds]
+  );
+  const totalNet = rows.reduce((sum, r) => sum + toAmount(r.netBalance), 0);
+  const isSingle = rows.length === 1;
+
+  const handleDelete = async () => {
+    if (!canDelete) return;
+    setDeleting(true);
+    const { addDeletedItem } = useDeleteHistoryStore.getState();
+    const failedByCustomer = new Map();
+    const markFailed = (customerId, count = 1) =>
+      failedByCustomer.set(String(customerId), (failedByCustomer.get(String(customerId)) || 0) + count);
+
+    try {
+      // Cached list can be stale — merge with what MySQL actually has for these customers
+      let targets = cachedEntries;
+      try {
+        const serverEntries = (await dbOperations.getAll('customer_ledger_entries', { forceRefresh: true }))
+          .filter((entry) => rowIds.has(String(entry.customer_id)));
+        const byId = new Map([...cachedEntries, ...serverEntries].map((entry) => [String(entry.id), entry]));
+        targets = [...byId.values()];
+      } catch (err) {
+        console.warn('Fresh ledger fetch failed, using cached entries:', err);
+      }
+
+      for (let i = 0; i < targets.length; i += 1) {
+        const entry = targets[i];
+        setProgress(`${i + 1} / ${targets.length}`);
+        try {
+          await dbOperations.delete('customer_ledger_entries', entry.id);
+          addDeletedItem('customer_ledger_entries', entry, {
+            customerId: entry.customer_id,
+            source: 'overall-credit-ledger',
+          });
+        } catch (err) {
+          markFailed(entry.customer_id);
+          console.error('Ledger entry delete failed:', entry.id, err);
+        }
+      }
+
+      for (const row of rows) {
+        if (Math.abs(toAmount(row.opening)) <= 0.009) continue;
+        try {
+          await dbOperations.update('customers', row.id, { opening_balance: 0 });
+        } catch (err) {
+          markFailed(row.id);
+          console.error('Opening balance reset failed:', row.id, err);
+        }
+      }
+
+      try {
+        const remaining = (await dbOperations.getAll('customer_ledger_entries', { forceRefresh: true }))
+          .filter((entry) => rowIds.has(String(entry.customer_id)));
+        for (const entry of remaining) {
+          if (!failedByCustomer.has(String(entry.customer_id))) markFailed(entry.customer_id);
+        }
+        await dbOperations.getAll('customers', { forceRefresh: true });
+      } catch (err) {
+        console.warn('Post-delete verification skipped:', err);
+      }
+
+      for (const row of rows) {
+        broadcastDataChange('customer_ledger_entries', 'delete', { customer_id: row.id });
+      }
+
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
+        const updatedLedger = await dbOperations.getAll('customer_ledger_entries');
+        await window.electron.fs.writeFile(
+          'C:/malwa-crm/Data_base/customer/Ledger.json',
+          JSON.stringify(updatedLedger, null, 2)
+        );
+      }
+
+      const clearedIds = rows.map((r) => String(r.id)).filter((id) => !failedByCustomer.has(id));
+      if (clearedIds.length) onDeleted?.(clearedIds);
+
+      if (failedByCustomer.size > 0) {
+        const failedNames = rows
+          .filter((r) => failedByCustomer.has(String(r.id)))
+          .map((r) => r.name)
+          .join(', ');
+        toast.error(
+          `${failedByCustomer.size} customer(s) fully clear nahi hue: ${failedNames}. Connection check karke dobara try karein.`
+        );
+      } else {
+        toast.success(
+          isSingle
+            ? `${rows[0].name} ledger cleared from database — balance ₹ 0.00`
+            : `${rows.length} customers ka ledger database se clear — balance ₹ 0.00`
+        );
+        onClose();
+      }
+    } finally {
+      setDeleting(false);
+      setProgress('');
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+      <div className="w-full max-w-md rounded-2xl bg-white shadow-2xl dark:bg-gray-900">
+        <div className="flex items-center justify-between border-b border-gray-200 px-5 py-4 dark:border-gray-700">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-5 w-5 text-red-600" />
+            <h2 className="text-base font-bold text-gray-900 dark:text-white">
+              {isSingle ? 'Delete Customer Ledger' : `Delete ${rows.length} Customer Ledgers`}
+            </h2>
+          </div>
+          <button
+            onClick={onClose}
+            disabled={deleting}
+            className="rounded-lg p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-gray-700"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        <div className="space-y-3 px-5 py-4 text-sm">
+          {isSingle ? (
+            <div className="rounded-xl bg-gray-50 px-4 py-3 dark:bg-gray-800">
+              <p className="font-bold text-gray-900 dark:text-white">{rows[0].name}</p>
+              {rows[0].phone !== '-' && <p className="text-xs text-gray-500 dark:text-gray-400">{rows[0].phone}</p>}
+              <div className="mt-2 grid grid-cols-2 gap-2 text-xs">
+                <span className="text-gray-500">Ledger entries:</span>
+                <span className="text-right font-semibold dark:text-white">{cachedEntries.length}</span>
+                <span className="text-gray-500">Opening balance:</span>
+                <span className="text-right font-semibold dark:text-white">₹ {formatAmount(rows[0].opening)}</span>
+                <span className="text-gray-500">Net balance:</span>
+                <span className={`text-right font-bold ${rows[0].netBalance > 0 ? 'text-red-600' : 'text-green-600'}`}>
+                  ₹ {formatAmount(Math.abs(rows[0].netBalance))}
+                </span>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-xl bg-gray-50 px-4 py-3 dark:bg-gray-800">
+              <div className="max-h-44 overflow-y-auto divide-y divide-gray-200 dark:divide-gray-700">
+                {rows.map((r) => (
+                  <div key={r.id} className="flex items-center justify-between gap-3 py-1.5 text-xs">
+                    <span className="font-semibold text-gray-900 dark:text-white truncate">{r.name}</span>
+                    <span className={`shrink-0 font-bold ${r.netBalance > 0 ? 'text-red-600' : 'text-green-600'}`}>
+                      ₹ {formatAmount(Math.abs(r.netBalance))}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              <div className="mt-2 grid grid-cols-2 gap-2 border-t border-gray-200 pt-2 text-xs dark:border-gray-700">
+                <span className="text-gray-500">Customers:</span>
+                <span className="text-right font-semibold dark:text-white">{rows.length}</span>
+                <span className="text-gray-500">Ledger entries:</span>
+                <span className="text-right font-semibold dark:text-white">{cachedEntries.length}</span>
+                <span className="text-gray-500">Total net balance:</span>
+                <span className={`text-right font-bold ${totalNet > 0 ? 'text-red-600' : 'text-green-600'}`}>
+                  ₹ {formatAmount(Math.abs(totalNet))}
+                </span>
+              </div>
+            </div>
+          )}
+
+          <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300">
+            {isSingle ? 'Is customer' : `In ${rows.length} customers`} ki saari ledger entries (debit, credit, settlements)
+            permanently delete ho jayengi aur opening balance 0 ho jayega. Account ₹ 0.00 ho jayega. Customer ka
+            naam/details delete nahi honge.
+          </p>
+
+          <div>
+            <label className="mb-1 block text-xs font-semibold text-gray-600 dark:text-gray-400">
+              Confirm karne ke liye <span className="font-bold text-red-600">{DELETE_CONFIRM_WORD}</span> type karein
+            </label>
+            <input
+              value={confirmText}
+              onChange={(e) => setConfirmText(e.target.value)}
+              autoFocus
+              disabled={deleting}
+              className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-red-600 focus:ring-1 focus:ring-red-600 dark:border-gray-600 dark:bg-gray-800 dark:text-white"
+            />
+          </div>
+
+          <div className="flex gap-3 pt-1">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={deleting}
+              className="flex-1 rounded-xl border border-gray-300 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-800"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleDelete}
+              disabled={!canDelete}
+              className="flex-1 rounded-xl bg-red-600 py-2.5 text-sm font-bold text-white hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {deleting
+                ? `Deleting${progress ? ` ${progress}` : '...'}`
+                : isSingle ? 'Delete Ledger' : `Delete ${rows.length} Ledgers`}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 const OverallCreditLedgerTab = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [settlementRow, setSettlementRow] = useState(null);
+  const [ledgerRow, setLedgerRow] = useState(null);
+  const [deleteRows, setDeleteRows] = useState(null);
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
+  const selectAllRef = useRef(null);
 
-  const customers = useLiveQuery(
-    () => db.customers.toArray(),
-    []
-  ) || [];
+  // Live queries read the IndexedDB cache; pull MySQL once on open so balances match the database
+  useEffect(() => {
+    Promise.all([
+      dbOperations.getAll('customers', { forceRefresh: true }),
+      dbOperations.getAll('customer_ledger_entries', { forceRefresh: true }),
+    ]).catch((err) => console.warn('Overall credit ledger refresh failed:', err));
+  }, []);
 
-  const ledgerEntries = useLiveQuery(
-    () => db.customer_ledger_entries.toArray(),
+  const { data: customers = [] } = useLiveQuery(
+    () => dbOperations.getAll('customers'),
     []
-  ) || [];
+  );
+
+  const { data: ledgerEntries = [] } = useLiveQuery(
+    () => dbOperations.getAll('customer_ledger_entries'),
+    []
+  );
 
   const rows = useMemo(() => {
     return customers
@@ -337,6 +705,49 @@ const OverallCreditLedgerTab = () => {
       )
     );
   }, [rows, searchTerm]);
+
+  const selectedRows = useMemo(
+    () => rows.filter((row) => selectedIds.has(String(row.id))),
+    [rows, selectedIds]
+  );
+  const visibleSelectedCount = filteredRows.filter((row) => selectedIds.has(String(row.id))).length;
+  const allVisibleSelected = filteredRows.length > 0 && visibleSelectedCount === filteredRows.length;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = visibleSelectedCount > 0 && !allVisibleSelected;
+    }
+  }, [visibleSelectedCount, allVisibleSelected]);
+
+  const toggleRow = (id) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      const key = String(id);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const toggleAllVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        filteredRows.forEach((row) => next.delete(String(row.id)));
+      } else {
+        filteredRows.forEach((row) => next.add(String(row.id)));
+      }
+      return next;
+    });
+  };
+
+  const handleDeleted = (clearedIds) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      clearedIds.forEach((id) => next.delete(String(id)));
+      return next;
+    });
+  };
 
   const totals = useMemo(() => {
     return filteredRows.reduce(
@@ -439,10 +850,31 @@ const OverallCreditLedgerTab = () => {
               className="w-full bg-transparent text-sm outline-none dark:text-dark-text"
             />
           </div>
-          <Button onClick={handleExportLedger} variant="secondary" size="sm">
-            <Download className="h-4 w-4 mr-2" />
-            Export Excel
-          </Button>
+          <div className="flex items-center gap-2">
+            {selectedRows.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set())}
+                  className="rounded-md px-2 py-1.5 text-xs font-medium text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-700"
+                >
+                  Clear selection
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDeleteRows(selectedRows)}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 transition-colors"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete Selected ({selectedRows.length})
+                </button>
+              </>
+            )}
+            <Button onClick={handleExportLedger} variant="secondary" size="sm">
+              <Download className="h-4 w-4 mr-2" />
+              Export Excel
+            </Button>
+          </div>
         </div>
 
         <div className="overflow-x-auto">
@@ -458,13 +890,42 @@ const OverallCreditLedgerTab = () => {
                 <th className="px-2 py-2 text-right">Credit</th>
                 <th className="px-2 py-2 text-right">Net Balance</th>
                 <th className="px-2 py-2">Last Date</th>
-                <th className="px-2 py-2 text-center">Action</th>
+                <th className="px-2 py-2 text-center">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                    <input
+                      ref={selectAllRef}
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      onChange={toggleAllVisible}
+                      disabled={filteredRows.length === 0}
+                      title="Select all"
+                      className="h-3.5 w-3.5 cursor-pointer accent-red-600"
+                    />
+                    Action
+                  </label>
+                </th>
               </tr>
             </thead>
             <tbody>
               {filteredRows.length > 0 ? filteredRows.map((row) => (
-                <tr key={row.id} className="border-b even:bg-gray-50 dark:border-gray-700 dark:even:bg-gray-800/50">
-                  <td className="px-2 py-1 font-medium align-middle dark:text-dark-text">{row.name}</td>
+                <tr
+                  key={row.id}
+                  className={`border-b dark:border-gray-700 ${
+                    selectedIds.has(String(row.id))
+                      ? 'bg-red-50 dark:bg-red-900/20'
+                      : 'even:bg-gray-50 dark:even:bg-gray-800/50'
+                  }`}
+                >
+                  <td className="px-2 py-1 font-medium align-middle dark:text-dark-text">
+                    <button
+                      type="button"
+                      onClick={() => setLedgerRow(row)}
+                      className="text-left font-medium text-brand-red hover:underline"
+                      title="Open customer ledger"
+                    >
+                      {row.name}
+                    </button>
+                  </td>
                   <td className="px-2 py-1 align-middle">{row.company}</td>
                   <td className="px-2 py-1 align-middle">{row.phone}</td>
                   <td className="px-2 py-1 text-right align-middle">₹ {formatAmount(row.yearlyTransaction)}</td>
@@ -478,13 +939,30 @@ const OverallCreditLedgerTab = () => {
                     {formatDate(row.lastTransactionDate)}
                   </td>
                   <td className="px-2 py-1 text-center align-middle">
-                    <button
-                      onClick={() => setSettlementRow(row)}
-                      className="inline-flex items-center gap-1 rounded-md bg-brand-red px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-700 transition-colors"
-                    >
-                      <IndianRupee className="h-3 w-3" />
-                      Settle
-                    </button>
+                    <div className="inline-flex items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.has(String(row.id))}
+                        onChange={() => toggleRow(row.id)}
+                        title="Select for bulk delete"
+                        className="h-3.5 w-3.5 cursor-pointer accent-red-600"
+                      />
+                      <button
+                        onClick={() => setSettlementRow(row)}
+                        className="inline-flex items-center gap-1 rounded-md bg-brand-red px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-700 transition-colors"
+                      >
+                        <IndianRupee className="h-3 w-3" />
+                        Settle
+                      </button>
+                      <button
+                        onClick={() => setDeleteRows([row])}
+                        title="Delete full ledger (balance → 0.00)"
+                        className="inline-flex items-center gap-1 rounded-md border border-red-300 bg-white px-2 py-1 text-xs font-semibold text-red-600 hover:bg-red-50 transition-colors dark:border-red-800 dark:bg-transparent dark:hover:bg-red-900/20"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        Delete
+                      </button>
+                    </div>
                   </td>
                 </tr>
               )) : (
@@ -499,11 +977,28 @@ const OverallCreditLedgerTab = () => {
         </div>
       </div>
 
+      {ledgerRow && (
+        <CustomerLedgerPopup
+          row={ledgerRow}
+          entries={ledgerEntries}
+          onClose={() => setLedgerRow(null)}
+        />
+      )}
+
       {settlementRow && (
         <SettlementModal
           row={settlementRow}
           onClose={() => setSettlementRow(null)}
           onSuccess={() => setSettlementRow(null)}
+        />
+      )}
+
+      {deleteRows && deleteRows.length > 0 && (
+        <DeleteLedgerModal
+          rows={deleteRows}
+          ledgerEntries={ledgerEntries}
+          onClose={() => setDeleteRows(null)}
+          onDeleted={handleDeleted}
         />
       )}
     </>

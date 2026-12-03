@@ -46,7 +46,7 @@ class FileBasedDataManager {
 
   // Create directory structure based on mapping
   async initializeFileStructure() {
-    if (!this.mapping || !window.electron?.fs) {
+    if (!window.__MALWA_LEGACY_CDRIVE_SYNC__ || !this.mapping || !window.electron?.fs) {
       console.warn('⚠️ File system not available or mapping not loaded');
       return false;
     }
@@ -124,7 +124,7 @@ class FileBasedDataManager {
 
   // Save IndexedDB data to file system
   async saveToFileSystem(storeName, data, subModule = null) {
-    if (!window.electron?.fs || !this.mapping) {
+    if (!window.__MALWA_LEGACY_CDRIVE_SYNC__ || !window.electron?.fs || !this.mapping) {
       console.warn('⚠️ File system or mapping not available');
       return false;
     }
@@ -171,7 +171,7 @@ class FileBasedDataManager {
 
   // Load data from file system
   async loadFromFileSystem(storeName, subModule = null) {
-    if (!window.electron?.fs || !this.mapping) {
+    if (!window.__MALWA_LEGACY_CDRIVE_SYNC__ || !window.electron?.fs || !this.mapping) {
       console.warn('⚠️ File system or mapping not available');
       return null;
     }
@@ -199,6 +199,7 @@ class FileBasedDataManager {
 
   // Update meta file for a module
   async updateMetaFile(folderPath, updatedStore) {
+    if (!window.__MALWA_LEGACY_CDRIVE_SYNC__) return;
     try {
       const metaPath = `${folderPath}/meta.json`;
       const timestamp = new Date().toISOString();
@@ -223,7 +224,7 @@ class FileBasedDataManager {
 
   // Sync IndexedDB with File System
   async syncIndexedDBToFiles() {
-    if (!this.mapping) {
+    if (!window.__MALWA_LEGACY_CDRIVE_SYNC__ || !this.mapping) {
       console.warn('⚠️ Mapping not loaded, cannot sync');
       return false;
     }
@@ -270,7 +271,7 @@ class FileBasedDataManager {
 
   // Get sync status
   async getSyncStatus() {
-    if (!this.mapping || !window.electron?.fs) {
+    if (!window.__MALWA_LEGACY_CDRIVE_SYNC__ || !this.mapping || !window.electron?.fs) {
       return {
         available: false,
         reason: 'File system or mapping not available'
@@ -337,7 +338,7 @@ class FileBasedDataManager {
       };
     }
 
-    if (window.electron?.fs) {
+    if (window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs) {
       try {
         const syncPath = `${this.basePath}/GoogleDrive_Sync`;
         const result = await window.electron.ensureDirectory(syncPath);

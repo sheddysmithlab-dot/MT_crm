@@ -19,6 +19,7 @@
 
 import { dbOperations } from '@/lib/db.js';
 import writeBehindCache from './writeBehindCacheManager.js';
+import { isApiModeEnabled } from '@/api/client';
 
 class CachedDatabaseOperations {
   constructor() {
@@ -57,7 +58,7 @@ class CachedDatabaseOperations {
       // Settings Module (12 stores)
       'settings', 'branches', 'roles', 'permissions', 'templates', 'taxes', 
       'hsn_codes', 'audit_logs', 'rate_history', 'rate_list_memory', 
-      'sequences', 'daily_tasks',
+      'sequences', 'daily_tasks', 'approval_requests',
       
       // Financial Module (2 stores)
       'payments', 'products',
@@ -73,6 +74,8 @@ class CachedDatabaseOperations {
    * Check if cache is available
    */
   isCacheAvailable() {
+    // Desktop write-behind only — web API mode uses MySQL + Dexie mirror
+    if (isApiModeEnabled()) return false;
     return this.cacheEnabled && this.cache && this.cache.isInitialized;
   }
 
@@ -216,8 +219,25 @@ class CachedDatabaseOperations {
   /**
    * Get all records from a store
    */
-  async getAll(storeName) {
-    return await this.db.getAll(storeName);
+  async getAll(storeName, options) {
+    return await this.db.getAll(storeName, options);
+  }
+
+  async refreshFromApi(storeName) {
+    if (typeof this.db.refreshFromApi === 'function') {
+      return await this.db.refreshFromApi(storeName);
+    }
+    return this.getAll(storeName, { forceRefresh: true });
+  }
+
+  /** Upsert into Dexie (+ MySQL when API mode) */
+  async put(storeName, data) {
+    if (typeof this.db.put === 'function') {
+      return await this.db.put(storeName, data);
+    }
+    const existing = data?.id ? await this.getById(storeName, data.id) : null;
+    if (existing) return this.update(storeName, data.id, data);
+    return this.insert(storeName, data);
   }
 
   /**
@@ -433,13 +453,6 @@ if (typeof window !== 'undefined') {
     get: (store, id) => cachedDb.get(store, id),
     getAll: (store) => cachedDb.getAll(store),
   };
-  
-  console.log('🔧 [CACHED-DB] Cached Database Operations loaded!');
-  console.log('📋 Available commands:');
-  console.log('  • window.cachedDb.stats() - Get cache statistics');
-  console.log('  • window.cachedDb.status() - Get cache status');
-  console.log('  • window.cachedDb.upload() - Trigger manual upload');
-  console.log('  • window.cachedDb.toggle(true/false) - Enable/disable cache');
 }
 
 export default cachedDb;

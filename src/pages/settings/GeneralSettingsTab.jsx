@@ -21,11 +21,12 @@ const sidebarNavItems = [
 ];
 
 const themeOptions = [
-  { value: 'theme1', label: 'Matalic Theme' },
   { value: 'theme2', label: 'Default Theme' },
   { value: 'theme3', label: 'Serene Aurora 🌊' },
-  { value: 'theme4', label: 'Evergreen 🌿' },
+  { value: 'theme5', label: 'Black Glass 🖤 — Super Intelligence' },
 ];
+
+const REMOVED_THEMES = new Set(['theme1', 'theme4']);
 
 const GeneralSettingsTab = () => {
   const { generalSettings, updateGeneralSettings, saveGeneralSetting, loadGeneralSetting } = useSettingsStore();
@@ -39,20 +40,41 @@ const GeneralSettingsTab = () => {
       setIsLoading(true);
       const result = await loadGeneralSetting();
       if (result.success && result.data) {
-        setSettings(result.data);
-        updateGeneralSettings(result.data);
+        let data = result.data;
+        if (REMOVED_THEMES.has(data.selectedTheme)) {
+          data = { ...data, selectedTheme: 'theme2' };
+        }
+        setSettings(data);
+        updateGeneralSettings(data);
       }
       setIsLoading(false);
     };
     loadSettings();
   }, []);
 
-  // Real-time theme sync
+  // Remap removed Metallic / Evergreen if still in store
   useEffect(() => {
-    if (settings.themeMode !== theme) {
+    if (REMOVED_THEMES.has(settings?.selectedTheme)) {
+      setSettings((prev) => ({ ...prev, selectedTheme: 'theme2' }));
+      updateGeneralSettings({ selectedTheme: 'theme2' });
+    }
+  }, [settings?.selectedTheme, updateGeneralSettings]);
+
+  // Mirror navbar ThemeToggle → local form state (avoid stale themeMode overwrite)
+  useEffect(() => {
+    const mode = generalSettings?.themeMode;
+    if (mode && mode !== settings.themeMode) {
+      setSettings((prev) => ({ ...prev, themeMode: mode }));
+    }
+  }, [generalSettings?.themeMode]);
+
+  // Apply saved themeMode → app theme only when settings form changes themeMode
+  useEffect(() => {
+    if (settings.themeMode && settings.themeMode !== theme) {
       setTheme(settings.themeMode);
     }
-  }, [settings.themeMode, theme, setTheme]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.themeMode, setTheme]);
 
   // Auto-save to new backend structure on any change
   useEffect(() => {
@@ -82,7 +104,7 @@ const GeneralSettingsTab = () => {
 
   const handleReset = () => {
     const defaults = {
-      themeMode: 'system',
+      themeMode: 'light',
       selectedTheme: 'theme2',
       language: 'English',
       financialYear: 'Apr-Mar',
@@ -94,6 +116,7 @@ const GeneralSettingsTab = () => {
     };
     setSettings(defaults);
     updateGeneralSettings(defaults);
+    setTheme('light');
     toast.success('Settings reset to defaults');
   };
 
@@ -151,8 +174,15 @@ const GeneralSettingsTab = () => {
             <select
               value={settings.selectedTheme || 'theme2'}
               onChange={(e) => {
-                setSettings({ ...settings, selectedTheme: e.target.value });
-                toast.success(`Theme selected: ${themeOptions.find((option) => option.value === e.target.value)?.label}`);
+                const next = e.target.value;
+                const patch = { selectedTheme: next };
+                // Black Glass is dark-only
+                if (next === 'theme5') {
+                  patch.themeMode = 'dark';
+                  setTheme('dark');
+                }
+                setSettings({ ...settings, ...patch });
+                toast.success(`Theme selected: ${themeOptions.find((option) => option.value === next)?.label}`);
               }}
               className="w-full px-2 py-1.5 text-sm font-medium border-2 border-orange-300 dark:border-orange-700 rounded-lg bg-white dark:bg-gray-800 focus:ring-2 focus:ring-orange-500 focus:border-orange-500 transition-all"
             >

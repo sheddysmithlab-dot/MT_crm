@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
+import useBackgroundRefresh from '@/hooks/useBackgroundRefresh';
 import { useSearchParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import Button from '@/components/ui/Button';
@@ -20,12 +21,22 @@ import {
   FileText,
   Edit,
 } from 'lucide-react';
-import { dbOperations } from '@/lib/db';
+import AccountPeriodLockButton, { usePartyPeriodLock } from '@/components/accounts/AccountPeriodLockButton';
+import { monthLabel } from '@/utils/accountPeriodLock';
+import { dbOperations, recalculateCustomerBalance } from '@/lib/db';
+import { getFinalSettledAmount, parseMoney } from '@/utils/settledAmount';
+import {
+  findInvoiceForLedgerEntry,
+  invoiceLedgerAmount,
+  ledgerDebit,
+} from '@/utils/invoiceLedgerSync';
 import { jsPDF } from 'jspdf';
-import html2canvas from 'html2canvas';
+import { html2canvasExport } from '@/utils/printHelpers';
 import { subscribeToEntity, broadcastDataChange } from '@/utils/dataSync';
 import { openPrintPreview, PRINT_PRESETS } from '@/utils/printHelpers';
 import { findCustomerByIdentity, buildCustomerIdentityPatch } from '@/utils/customerIdentity';
+import DevJobUidChip from '@/components/DevJobUidChip';
+import { getJobUid } from '@/utils/jobUid';
 
 const CustomerLedgerTab = () => {
   const [searchParams] = useSearchParams();
@@ -36,10 +47,30 @@ const CustomerLedgerTab = () => {
   const [loading, setLoading] = useState(false);
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
+  const [lockMonth, setLockMonth] = useState(
+    `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`
+  );
+  const { locked: accountMonthLocked, isDateLocked } = usePartyPeriodLock(
+    'customer',
+    selectedCustomerId,
+    lockMonth
+  );
   const [searchTerm, setSearchTerm] = useState('');
   const [challanModalOpen, setChallanModalOpen] = useState(false);
   const [selectedChallan, setSelectedChallan] = useState(null);
   const [challanLoading, setChallanLoading] = useState(false);
+  const [isAddLedgerOpen, setIsAddLedgerOpen] = useState(false);
+  const [savingLedger, setSavingLedger] = useState(false);
+  const [ledgerCustomers, setLedgerCustomers] = useState([]);
+  const [ledgerForm, setLedgerForm] = useState({
+    customer_id: '',
+    entry_date: new Date().toISOString().split('T')[0],
+    type: 'sale',
+    vehicle_no: '',
+    challan_no: '',
+    description: '',
+    amount: '',
+  });
   const [stats, setStats] = useState({
     totalDebit: 0,
     totalCredit: 0,
@@ -69,30 +100,33 @@ const CustomerLedgerTab = () => {
     }
   }, [selectedCustomerId, startDate, endDate]);
 
-  // Auto-refresh when page becomes visible or focused
   useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (!document.hidden && selectedCustomerId) {
-        fetchLedgerData();
-        loadSelectedCustomer();
-      }
+    const openAddLedger = () => {
+      setLedgerForm({
+        customer_id: selectedCustomerId || '',
+        entry_date: new Date().toISOString().split('T')[0],
+        type: 'sale',
+        vehicle_no: '',
+        challan_no: '',
+        description: '',
+        amount: '',
+      });
+      setIsAddLedgerOpen(true);
+      dbOperations.getAll('customers').then((list) => {
+        setLedgerCustomers(
+          (list || []).slice().sort((a, b) => (a.name || '').localeCompare(b.name || ''))
+        );
+      }).catch(() => setLedgerCustomers([]));
     };
+    window.addEventListener('crm:open-add-ledger', openAddLedger);
+    return () => window.removeEventListener('crm:open-add-ledger', openAddLedger);
+  }, [selectedCustomerId]);
 
-    const handleFocus = () => {
-      if (selectedCustomerId) {
-        fetchLedgerData();
-        loadSelectedCustomer();
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', handleFocus);
-
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', handleFocus);
-    };
-  }, [selectedCustomerId, startDate, endDate]);
+  // Silent, throttled background refresh when the tab regains focus
+  useBackgroundRefresh(
+    () => Promise.all([fetchLedgerData(), loadSelectedCustomer()]),
+    { enabled: Boolean(selectedCustomerId), deps: [selectedCustomerId, startDate, endDate] }
+  );
 
   // Listen for cash receipt changes from Accounts module
   useEffect(() => {
@@ -162,19 +196,8 @@ const CustomerLedgerTab = () => {
     return () => unsubscribe();
   }, [selectedCustomerId]);
 
-  // Add polling for real-time updates every 3 seconds (reduced from 5)
-  useEffect(() => {
-    if (!selectedCustomerId) return;
-
-    const pollInterval = setInterval(() => {
-      fetchLedgerData();
-    }, 3000); // More frequent polling for real-time feel
-
-    return () => clearInterval(pollInterval);
-  }, [selectedCustomerId, startDate, endDate]);
-
   const saveCustomersToBackend = async () => {
-    if (!window.electron?.fs?.writeFile) return;
+    if (!(window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) return;
 
     try {
       const allCustomers = await dbOperations.getAll('customers');
@@ -295,6 +318,55 @@ const CustomerLedgerTab = () => {
     }
   };
 
+  const handleSaveNewLedger = async (e) => {
+    e.preventDefault();
+    if (savingLedger) return;
+    const customerId = ledgerForm.customer_id;
+    const amount = parseFloat(ledgerForm.amount);
+    if (!customerId) {
+      toast.error('Please select a customer');
+      return;
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      toast.error('Please enter a valid amount');
+      return;
+    }
+    if (isDateLocked(ledgerForm.entry_date)) {
+      toast.error(`This account is locked for ${monthLabel(ledgerForm.entry_date)}. Unlock to add entries.`);
+      return;
+    }
+    const isPayment = ledgerForm.type === 'payment';
+    setSavingLedger(true);
+    try {
+      const saved = await dbOperations.insert('customer_ledger_entries', {
+        customer_id: customerId,
+        entry_date: ledgerForm.entry_date,
+        type: isPayment ? 'payment' : 'sale',
+        description: ledgerForm.description || (isPayment ? 'Payment' : 'Sale'),
+        debit: isPayment ? 0 : amount,
+        credit: isPayment ? amount : 0,
+        reference_type: 'manual',
+        challan_no: ledgerForm.challan_no || undefined,
+        vehicle_no: ledgerForm.vehicle_no || undefined,
+      });
+      await recalculateCustomerBalance(customerId);
+      broadcastDataChange('customer_ledger_entries', 'add', { ...saved, customer_id: customerId });
+      toast.success('Ledger entry added');
+      setIsAddLedgerOpen(false);
+      if (String(selectedCustomerId) === String(customerId)) {
+        await fetchLedgerData();
+      } else {
+        setSelectedCustomerId(String(customerId));
+      }
+      await fetchCustomers();
+    } catch (err) {
+      console.error('Add ledger failed:', err);
+      toast.error(err?.message || 'Failed to add ledger entry');
+    } finally {
+      setSavingLedger(false);
+    }
+  };
+
   const fetchCustomers = async () => {
     try {
       const allCustomers = await dbOperations.getAll('customers') || [];
@@ -320,18 +392,87 @@ const CustomerLedgerTab = () => {
     setLoading(true);
     try {
       let data = [];
-      
-      try {
-        // Try to get data using index first
-        data = await dbOperations.getByIndex('customer_ledger_entries', 'customer_id', selectedCustomerId);
-      } catch (indexError) {
-        // If index doesn't exist, fall back to getting all entries and filtering
-        console.warn('customer_id index not found, using fallback method');
-        const allEntries = await dbOperations.getAll('customer_ledger_entries');
-        data = allEntries.filter(entry => entry.customer_id === selectedCustomerId);
-      }
+      const allEntries = await dbOperations.getAll('customer_ledger_entries', { forceRefresh: true });
+      data = (allEntries || []).filter(entry => entry.customer_id === selectedCustomerId);
       
       data = Array.isArray(data) ? data : [];
+
+      // Align sale/challan debit with Final Settled Amount (not labour/vendor).
+      try {
+        const sellChallans = await dbOperations.getAll('sell_challans', { forceRefresh: true }).catch(() => []);
+        const byChallanNo = new Map();
+        const byId = new Map();
+        (sellChallans || []).forEach((ch) => {
+          if (ch?.id) byId.set(String(ch.id), ch);
+          if (ch?.challan_no) byChallanNo.set(String(ch.challan_no).toLowerCase(), ch);
+        });
+
+        for (let i = 0; i < data.length; i += 1) {
+          const entry = data[i];
+          const isSale =
+            entry.type === 'sale' ||
+            entry.type === 'challan' ||
+            entry.reference_type === 'challan';
+          // Invoice edits own this row. Do not pull the debit back to an older challan settlement.
+          if (entry.type === 'invoice' || entry.reference_type === 'invoice') continue;
+          if (!isSale || !(parseMoney(entry.debit) > 0)) continue;
+
+          const challan =
+            (entry.reference_id && byId.get(String(entry.reference_id))) ||
+            (entry.challan_no && byChallanNo.get(String(entry.challan_no).toLowerCase())) ||
+            null;
+          if (!challan) continue;
+
+          const settled = getFinalSettledAmount(challan);
+          if (!(settled > 0)) continue;
+          if (Math.abs(parseMoney(entry.debit) - settled) < 0.01) continue;
+
+          const patched = { ...entry, debit: settled, debit_amount: settled };
+          data[i] = patched;
+          try {
+            await dbOperations.update('customer_ledger_entries', entry.id, ledgerDebit(settled));
+          } catch (err) {
+            console.warn('Failed to sync ledger debit to settled amount', err);
+          }
+        }
+      } catch (healErr) {
+        console.warn('Ledger settled-amount heal skipped:', healErr);
+      }
+
+      // Sell-invoice debit must follow the invoice total. An edit used to write
+      // only `debit`, and the stored `debit_amount` put the old figure back.
+      try {
+        const invoices = await dbOperations.getAll('invoices', { forceRefresh: true }).catch(() => []);
+        const linked = data.map((entry) => ({ entry, invoice: findInvoiceForLedgerEntry(entry, invoices) }));
+        const counts = new Map();
+        linked.forEach(({ invoice }) => {
+          if (!invoice?.id) return;
+          counts.set(invoice.id, (counts.get(invoice.id) || 0) + 1);
+        });
+        for (let i = 0; i < data.length; i += 1) {
+          const invoice = linked[i]?.invoice;
+          if (!invoice?.id || counts.get(invoice.id) !== 1) continue;
+          const amount = invoiceLedgerAmount(invoice);
+          if (!(amount > 0)) continue;
+          const entry = data[i];
+          const debitNow = parseMoney(entry.debit_amount ?? entry.debit);
+          if (Math.abs(debitNow - amount) < 0.01 && Math.abs(parseMoney(entry.debit) - amount) < 0.01) continue;
+          const patched = { ...entry, ...ledgerDebit(amount) };
+          data[i] = patched;
+          try {
+            await dbOperations.update('customer_ledger_entries', entry.id, {
+              ...ledgerDebit(amount),
+              invoice_no: invoice.invoice_no || invoice.invoice_number || entry.invoice_no,
+              reference_id: entry.reference_id || invoice.id,
+              reference_type: 'invoice',
+            });
+          } catch (err) {
+            console.warn('Failed to sync ledger debit to invoice total', err);
+          }
+        }
+      } catch (invoiceHealErr) {
+        console.warn('Invoice ledger heal skipped:', invoiceHealErr);
+      }
 
       // Apply date filters
       let filteredData = data;
@@ -622,7 +763,7 @@ const CustomerLedgerTab = () => {
       }
       
       // Save to backend
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         const updatedLedger = await dbOperations.getAll('customer_ledger_entries');
         await window.electron.fs.writeFile(
           'C:/malwa-crm/Data_base/customer/Ledger.json',
@@ -776,7 +917,7 @@ const CustomerLedgerTab = () => {
 
       const pageWidthPx = 1120;
       const pageHeightPx = 792;
-      const toCanvas = async (el) => html2canvas(el, {
+      const toCanvas = async (el) => html2canvasExport(el, {
         scale: 3,
         useCORS: true,
         backgroundColor: '#ffffff',
@@ -1036,12 +1177,27 @@ const CustomerLedgerTab = () => {
                     variant="outline" 
                     size="sm" 
                     onClick={handleCleanupDuplicates}
+                    disabled={accountMonthLocked}
                     className="text-orange-600 border-orange-300 hover:bg-orange-50"
                     title="Remove duplicate payment entries"
                   >
                     <Trash2 className="h-4 w-4 mr-2" />
                     Fix Duplicates
                   </Button>
+                  <input
+                    type="month"
+                    value={lockMonth}
+                    onChange={(e) => setLockMonth(e.target.value)}
+                    className="ml-auto p-2 text-sm border border-gray-300 rounded-lg bg-white dark:bg-dark-card dark:border-gray-600 dark:text-dark-text"
+                    title="Month to lock / unlock"
+                  />
+                  <AccountPeriodLockButton
+                    className=""
+                    partyType="customer"
+                    partyId={selectedCustomerId}
+                    partyName={selectedCustomer?.name || ''}
+                    period={lockMonth}
+                  />
                 </div>
               )}
             </div>
@@ -1230,7 +1386,7 @@ const CustomerLedgerTab = () => {
             <div className="text-center py-4">
               <p className="text-gray-500 dark:text-gray-400">Please select a customer to view ledger</p>
             </div>
-          ) : loading ? (
+          ) : loading && !ledgerEntries.length ? (
             <div className="text-center py-4">
               <div className="inline-block animate-spin rounded-full h-8 w-8 border-b-2 border-brand-red"></div>
               <p className="mt-2 text-gray-500 dark:text-gray-400">Loading ledger entries...</p>
@@ -1270,7 +1426,10 @@ const CustomerLedgerTab = () => {
                         {new Date(entry.entry_date).toLocaleDateString('en-GB')}
                       </td>
                       <td className="px-2 py-0.5 text-gray-700 dark:text-gray-300 font-medium">
-                        {entry.vehicle_no || '-'}
+                        <div className="flex flex-col gap-0.5">
+                          <span>{entry.vehicle_no || '-'}</span>
+                          <DevJobUidChip jobUid={getJobUid(entry)} recordId={entry.reference_id} label="ref" />
+                        </div>
                       </td>
                       <td className="px-2 py-0.5 text-gray-700 dark:text-gray-300">
                         <span className={`px-2 py-1 rounded text-xs ${
@@ -1346,6 +1505,97 @@ const CustomerLedgerTab = () => {
           </div>
         </Card>
       </div>
+
+      <Modal isOpen={isAddLedgerOpen} onClose={() => setIsAddLedgerOpen(false)} title="Add New Ledger">
+        <form onSubmit={handleSaveNewLedger} className="space-y-4">
+          <div>
+            <label className="block text-sm font-medium mb-1 dark:text-gray-300">Customer *</label>
+            <select
+              value={ledgerForm.customer_id}
+              onChange={(e) => setLedgerForm({ ...ledgerForm, customer_id: e.target.value })}
+              className="w-full p-2 border rounded-lg bg-transparent dark:border-gray-600 dark:text-dark-text"
+              required
+            >
+              <option value="">Select customer</option>
+              {ledgerCustomers.map((c) => (
+                <option key={c.id} value={c.id}>{c.name}{c.phone ? ` (${c.phone})` : ''}</option>
+              ))}
+            </select>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-sm font-medium mb-1 dark:text-gray-300">Date *</label>
+              <input
+                type="date"
+                value={ledgerForm.entry_date}
+                onChange={(e) => setLedgerForm({ ...ledgerForm, entry_date: e.target.value })}
+                className="w-full p-2 border rounded-lg bg-transparent dark:border-gray-600 dark:text-dark-text"
+                required
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium mb-1 dark:text-gray-300">Type *</label>
+              <select
+                value={ledgerForm.type}
+                onChange={(e) => setLedgerForm({ ...ledgerForm, type: e.target.value })}
+                className="w-full p-2 border rounded-lg bg-transparent dark:border-gray-600 dark:text-dark-text"
+              >
+                <option value="sale">Sale (Debit)</option>
+                <option value="payment">Payment (Credit)</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label className="block text-sm font-medium mb-1 dark:text-gray-300">Amount (₹) *</label>
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              value={ledgerForm.amount}
+              onChange={(e) => setLedgerForm({ ...ledgerForm, amount: e.target.value })}
+              className="w-full p-2 border rounded-lg bg-transparent dark:border-gray-600 dark:text-dark-text"
+              required
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-sm font-medium mb-1 dark:text-gray-300">Vehicle No</label>
+              <input
+                type="text"
+                value={ledgerForm.vehicle_no}
+                onChange={(e) => setLedgerForm({ ...ledgerForm, vehicle_no: e.target.value })}
+                className="w-full p-2 border rounded-lg bg-transparent dark:border-gray-600 dark:text-dark-text"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium mb-1 dark:text-gray-300">Challan / Receipt No</label>
+              <input
+                type="text"
+                value={ledgerForm.challan_no}
+                onChange={(e) => setLedgerForm({ ...ledgerForm, challan_no: e.target.value })}
+                className="w-full p-2 border rounded-lg bg-transparent dark:border-gray-600 dark:text-dark-text"
+              />
+            </div>
+          </div>
+          <div>
+            <label className="block text-sm font-medium mb-1 dark:text-gray-300">Work / Description</label>
+            <input
+              type="text"
+              value={ledgerForm.description}
+              onChange={(e) => setLedgerForm({ ...ledgerForm, description: e.target.value })}
+              className="w-full p-2 border rounded-lg bg-transparent dark:border-gray-600 dark:text-dark-text"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <Button type="button" variant="secondary" disabled={savingLedger} onClick={() => setIsAddLedgerOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={savingLedger}>
+              {savingLedger ? 'Saving...' : 'Save Entry'}
+            </Button>
+          </div>
+        </form>
+      </Modal>
 
       {/* Challan Details Modal */}
       <Modal

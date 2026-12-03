@@ -1,19 +1,32 @@
 /**
  * HTTP client for Malwa CRM Python API (Option B).
- * Set VITE_API_URL (e.g. http://127.0.0.1:8000/api) and VITE_USE_API=true
+ * Set VITE_API_URL (e.g. https://crm.malwatrolley.com/api) and VITE_USE_API=true
  */
 const TOKEN_KEY = 'malwa_crm_api_token';
 
 export function getApiBaseUrl() {
-  const raw = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/api';
+  // Production web: always same-origin /api (Hostinger api-bridge.php → VPS :8015)
+  if (typeof window !== 'undefined' && !window.electron?.isElectron) {
+    const envUrl = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+    // Prefer relative /api so File Manager deploy works without CORS / IP issues
+    if (!envUrl || envUrl.includes('malwatrolley.com') || envUrl.includes('127.0.0.1') || envUrl.includes('localhost')) {
+      return `${window.location.origin}/api`;
+    }
+    return envUrl;
+  }
+  // Electron desktop → Hostinger bridge (same MySQL as Web CRM)
+  const raw =
+    import.meta.env.VITE_API_URL ||
+    'https://crm.malwatrolley.com/api';
   return raw.replace(/\/$/, '');
 }
 
 export function isApiModeEnabled() {
-  // Explicit flag, or when not running inside Electron
-  if (import.meta.env.VITE_USE_API === 'true') return true;
+  // Explicit off keeps pure local/desktop-file mode
   if (import.meta.env.VITE_USE_API === 'false') return false;
-  return typeof window !== 'undefined' && !window.electron?.isElectron;
+  if (import.meta.env.VITE_USE_API === 'true') return true;
+  // Default ON for web AND Electron so job-sheet credits reach Hostinger MySQL
+  return typeof window !== 'undefined';
 }
 
 export function getAccessToken() {

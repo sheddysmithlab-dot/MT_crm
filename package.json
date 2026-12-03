@@ -16,6 +16,8 @@
     "build": "vite build",
     "build:deploy": "vite build && node scripts/prepare-frontend-deploy.mjs",
     "build:deploy:frontend": "vite build && node scripts/prepare-frontend-deploy.mjs",
+    "deploy:ftp": "python scripts/ftp_deploy_frontend.py",
+    "build:deploy:ftp": "npm run build:deploy:frontend && python scripts/ftp_deploy_frontend.py",
     "build:deploy:backend": "node scripts/prepare-backend-deploy.mjs",
     "build:deploy:all": "npm run build:deploy:frontend && npm run build:deploy:backend",
     "preview": "vite preview",

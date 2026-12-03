@@ -5,11 +5,16 @@ import Button from '@/components/ui/Button';
 import Modal from '@/components/ui/Modal';
 import { toast } from 'sonner';
 import { Calendar, Receipt, FileText, CheckCircle, XCircle, AlertCircle, Edit, X, Save, DollarSign, Printer } from 'lucide-react';
+import SendForApprovalButton from '@/components/approvals/SendForApprovalButton';
+import AccountPeriodLockButton, { usePartyPeriodLock } from '@/components/accounts/AccountPeriodLockButton';
+import { monthLabel } from '@/utils/accountPeriodLock';
 import { dbOperations } from '@/lib/db';
 import { subscribeToEntity } from '@/utils/dataSync';
 import { broadcastDataChange } from '@/utils/dataSync';
 import { handlePaymentFocus, handlePaymentBlur, validateDecimalInput } from '@/utils/inputValidation';
 import { openPrintPreview, PRINT_PRESETS } from '@/utils/printHelpers';
+import useBackgroundRefresh, { sameData } from '@/hooks/useBackgroundRefresh';
+import useUrlState from '@/hooks/useUrlState';
 
 const getWeekDates = (date) => {
   const curr = new Date(date);
@@ -39,6 +44,54 @@ const PAYMENT_MODE_LABELS = {
   upi: 'UPI',
   bank_transfer: 'Bank Transfer',
   cheque: 'Cheque',
+};
+
+/** Normalize attendance/voucher day to YYYY-MM-DD for reliable includes() matching. */
+const toDayKey = (value) => {
+  if (value == null || value === '') return '';
+  if (value instanceof Date && !Number.isNaN(value.getTime())) {
+    const y = value.getFullYear();
+    const m = String(value.getMonth() + 1).padStart(2, '0');
+    const d = String(value.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  const s = String(value).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const parsed = new Date(s);
+  if (!Number.isNaN(parsed.getTime())) return toDayKey(parsed);
+  return s.slice(0, 10);
+};
+
+const attendanceDay = (attendance) =>
+  toDayKey(attendance?.attendance_date ?? attendance?.date);
+
+/** Non-overtime employees: machine days count as 9h; short hours accrue per month,
+ *  this many are free, excess is deducted on the month's last machine row.
+ *  Keep in sync with LABOUR_SHORT_HOURS_ALLOWANCE in backend/app/core/config.py. */
+const SHORT_HOURS_ALLOWANCE = 24;
+const STANDARD_DAY_HOURS = 9;
+
+const TODAY_KEY = new Date().toISOString().split('T')[0];
+const CURRENT_MONTH_KEY = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+const MONTH_START_KEY = (() => {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
+})();
+const isMachineRow = (a) =>
+  a?.source === 'etimeoffice' || String(a?.notes || '').startsWith('eTimeOffice sync Empcode=');
+/** Hours one row consumes from the non-OT monthly allowance (mirror of backend short_hours_of):
+ *  machine present day with IN+OUT → 9 − span; half_day / leave / sick → 9 − hours_worked. */
+const shortHoursOf = (a) => {
+  const status = a?.status;
+  if (status === 'present') {
+    if (!isMachineRow(a) || Number(a?.punch_count || 0) < 2) return 0;
+    return Math.max(0, parseFloat(a?.short_hours) || 0);
+  }
+  if (status === 'half_day' || status === 'leave' || status === 'sick') {
+    const hours = parseFloat(a?.hours_worked) || 0;
+    return Math.min(STANDARD_DAY_HOURS, Math.max(0, STANDARD_DAY_HOURS - hours));
+  }
+  return 0;
 };
 
 const normalizePaymentModeValue = (value) => {
@@ -160,22 +213,33 @@ const VoucherPaymentModal = ({ employee, weekData, onSave, onCancel }) => {
   );
 };
 
-const LabourLedgerTab = () => {
+const LabourLedgerTab = ({ onAttendanceRangeChange } = {}) => {
   const { labour: employees, fetchLabour } = useLabourStore();
-  const [selectedEmployeeId, setSelectedEmployeeId] = useState('');
-  const [currentWeekStart, setCurrentWeekStart] = useState(new Date().toISOString().split('T')[0]);
+  // Selection lives in the URL (?emp=&mode=&month=&week=&from=&to=) so a reload /
+  // back button / shared link reopens the exact same ledger view.
+  const [selectedEmployeeId, setSelectedEmployeeId] = useUrlState('emp', '');
+  const [currentWeekStart, setCurrentWeekStart] = useUrlState('week', TODAY_KEY);
   const [weekAttendance, setWeekAttendance] = useState([]);
+  const ledgerRequestRef = useRef(0);
   const [isCardPreviewOpen, setIsCardPreviewOpen] = useState(false);
   const [isVoucherModalOpen, setIsVoucherModalOpen] = useState(false);
   const [labourVouchers, setLabourVouchers] = useState([]);
   const [ledgerPaymentModes, setLedgerPaymentModes] = useState({});
-  const [dateRangeMode, setDateRangeMode] = useState('month');
-  const [selectedMonth, setSelectedMonth] = useState(`${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`);
-  const [customStartDate, setCustomStartDate] = useState(() => {
-    const now = new Date();
-    return new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
-  });
-  const [customEndDate, setCustomEndDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [dateRangeMode, setDateRangeMode] = useUrlState('mode', 'month');
+  const [selectedMonth, setSelectedMonth] = useUrlState('month', CURRENT_MONTH_KEY);
+  const [customStartDate, setCustomStartDate] = useUrlState('from', MONTH_START_KEY);
+  const [customEndDate, setCustomEndDate] = useUrlState('to', TODAY_KEY);
+  const lockPeriod =
+    dateRangeMode === 'month'
+      ? selectedMonth
+      : dateRangeMode === 'week'
+        ? String(currentWeekStart || '').slice(0, 7)
+        : String(customStartDate || selectedMonth).slice(0, 7);
+  const { locked: accountMonthLocked, isDateLocked } = usePartyPeriodLock(
+    'labour',
+    selectedEmployeeId,
+    lockPeriod
+  );
   const [editingRowDate, setEditingRowDate] = useState(null);
   const [editingRowData, setEditingRowData] = useState(null);
   const [historicalOpeningBalance, setHistoricalOpeningBalance] = useState(0);
@@ -258,14 +322,62 @@ const LabourLedgerTab = () => {
   const periodStartDate = activeDates[0] || '';
 
   useEffect(() => {
+    if (typeof onAttendanceRangeChange !== 'function') return;
+    const dates = getActiveDateRange();
+    const empCode = String(
+      selectedEmployee?.code ||
+        selectedEmployee?.etimeoffice_empcode ||
+        selectedEmployee?.data_json?.etimeoffice_empcode ||
+        ''
+    ).trim();
+    const hasEmployee = Boolean(selectedEmployeeId && selectedEmployee);
+    const hasRange = dates.length > 0;
+    const label =
+      dateRangeMode === 'month'
+        ? new Date(`${selectedMonth}-01T12:00:00`).toLocaleDateString('en-GB', {
+            month: 'short',
+            year: 'numeric',
+          })
+        : dateRangeMode === 'week'
+          ? 'this week'
+          : 'selected dates';
+
+    onAttendanceRangeChange({
+      ready: hasEmployee && hasRange && Boolean(empCode),
+      fromDate: hasRange ? dates[0] : null,
+      toDate: hasRange ? dates[dates.length - 1] : null,
+      label,
+      mode: dateRangeMode,
+      selectedMonth,
+      employeeId: selectedEmployeeId || null,
+      employeeName: selectedEmployee?.name || '',
+      empCode: empCode || null,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- range derived from mode + selectors
+  }, [
+    onAttendanceRangeChange,
+    dateRangeMode,
+    selectedMonth,
+    customStartDate,
+    customEndDate,
+    currentWeekStart,
+    selectedEmployeeId,
+    selectedEmployee,
+  ]);
+
+  useEffect(() => {
     fetchLabour();
   }, [fetchLabour]);
 
   const fetchWeekAttendance = async () => {
     try {
-      const allAttendance = await dbOperations.getAll('labour_attendance');
+      const allAttendance = await dbOperations.refreshFromApi('labour_attendance').catch(() =>
+        dbOperations.getAll('labour_attendance')
+      );
       const periodAttendance = allAttendance.filter(
-        (attendance) => attendance.labour_id === selectedEmployeeId && activeDates.includes(attendance.attendance_date)
+        (attendance) =>
+          attendance.labour_id === selectedEmployeeId &&
+          activeDates.includes(attendanceDay(attendance))
       );
       setWeekAttendance(periodAttendance);
     } catch (error) {
@@ -290,6 +402,11 @@ const LabourLedgerTab = () => {
 
   const refreshLedgerData = async () => {
     const baseOpeningBalance = parseFloat(selectedEmployee?.opening_balance || 0);
+    // Race guard: employee/month can change while a slow refresh is in flight.
+    // Only the most recent request may write state, otherwise an older period's
+    // attendance/vouchers can land on top of the newly selected period.
+    const requestId = ++ledgerRequestRef.current;
+    const isCurrent = () => ledgerRequestRef.current === requestId;
 
     if (!selectedEmployeeId || activeDates.length === 0 || !periodStartDate) {
       setWeekAttendance([]);
@@ -302,45 +419,39 @@ const LabourLedgerTab = () => {
       return;
     }
 
-    try {
-      const [allAttendance, allVouchers, allLedgerEntries] = await Promise.all([
-        dbOperations.getAll('labour_attendance'),
-        dbOperations.getAll('vouchers'),
-        dbOperations.getAll('labour_ledger_entries'),
-      ]);
+    // Derive period state from full tables; only touch React state when something
+    // actually changed so a background refresh never re-renders (or blanks) the table.
+    const applyLedgerData = (allAttendance, allVouchers, allLedgerEntries) => {
+      if (!isCurrent()) return;
 
-      const employeeAttendance = allAttendance.filter(
-        (attendance) => attendance.labour_id === selectedEmployeeId
+      const employeeAttendance = (allAttendance || []).filter(
+        (attendance) =>
+          attendance.labour_id === selectedEmployeeId && !attendance.deleted_at
       );
-      const employeeVouchers = allVouchers.filter(
+      const employeeVouchers = (allVouchers || []).filter(
         (voucher) =>
           voucher.payee_type === 'labour' &&
-          voucher.payee_id === selectedEmployeeId
+          voucher.payee_id === selectedEmployeeId &&
+          !voucher.deleted_at
       );
 
       const periodAttendance = employeeAttendance.filter((attendance) =>
-        activeDates.includes(attendance.attendance_date)
+        activeDates.includes(attendanceDay(attendance))
       );
       const periodVouchers = employeeVouchers.filter((voucher) =>
-        activeDates.includes(voucher.voucher_date)
+        activeDates.includes(toDayKey(voucher.voucher_date))
       );
 
       const previousEarnings = employeeAttendance
-        .filter((attendance) => String(attendance.attendance_date || '') < periodStartDate)
+        .filter((attendance) => attendanceDay(attendance) < periodStartDate)
         .reduce((sum, attendance) => sum + (parseFloat(attendance.payment_amount) || 0), 0);
 
       const previousPayments = employeeVouchers
         .filter((voucher) => String(voucher.voucher_date || '') < periodStartDate)
         .reduce((sum, voucher) => sum + (parseFloat(voucher.amount) || 0), 0);
 
-      setWeekAttendance(periodAttendance);
-      setLabourVouchers(periodVouchers);
-      setHistoricalOpeningBalance(baseOpeningBalance + previousEarnings - previousPayments);
-      setHasPreviousBalanceHistory(previousEarnings > 0 || previousPayments > 0);
-
       const paymentModeMap = {};
-
-      allLedgerEntries
+      (allLedgerEntries || [])
         .filter((entry) => entry.labour_id === selectedEmployeeId && entry.reference_type === 'voucher' && entry.reference_id)
         .forEach((entry) => {
           const mode = normalizePaymentModeValue(entry.payment_mode);
@@ -349,10 +460,44 @@ const LabourLedgerTab = () => {
           }
         });
 
-      setLedgerPaymentModes(paymentModeMap);
+      setWeekAttendance((prev) => (sameData(prev, periodAttendance) ? prev : periodAttendance));
+      setLabourVouchers((prev) => (sameData(prev, periodVouchers) ? prev : periodVouchers));
+      setHistoricalOpeningBalance(baseOpeningBalance + previousEarnings - previousPayments);
+      setHasPreviousBalanceHistory(previousEarnings > 0 || previousPayments > 0);
+      setLedgerPaymentModes((prev) => (sameData(prev, paymentModeMap) ? prev : paymentModeMap));
+    };
+
+    // Phase 1 — instant: local cache (Dexie). Table shows immediately, no spinner.
+    try {
+      const [cachedAttendance, cachedVouchers, cachedLedger] = await Promise.all([
+        dbOperations.getAll('labour_attendance', { skipRefresh: true }).catch(() => []),
+        dbOperations.getAll('vouchers', { skipRefresh: true }).catch(() => []),
+        dbOperations.getAll('labour_ledger_entries', { skipRefresh: true }).catch(() => []),
+      ]);
+      if (cachedAttendance.length || cachedVouchers.length || cachedLedger.length) {
+        applyLedgerData(cachedAttendance, cachedVouchers, cachedLedger);
+      }
+    } catch {
+      /* cache miss — API phase below */
+    }
+
+    // Phase 2 — silent revalidate from MySQL; state is swapped only if it differs.
+    try {
+      const [allAttendance, allVouchers, allLedgerEntries] = await Promise.all([
+        dbOperations.refreshFromApi('labour_attendance').catch(() =>
+          dbOperations.getAll('labour_attendance', { skipRefresh: true })
+        ),
+        dbOperations.refreshFromApi('vouchers').catch(() =>
+          dbOperations.getAll('vouchers', { skipRefresh: true })
+        ),
+        dbOperations.refreshFromApi('labour_ledger_entries').catch(() =>
+          dbOperations.getAll('labour_ledger_entries', { skipRefresh: true })
+        ),
+      ]);
+      applyLedgerData(allAttendance, allVouchers, allLedgerEntries);
     } catch (error) {
-      console.error('Error loading labour ledger payment modes:', error);
-      setLedgerPaymentModes({});
+      if (!isCurrent()) return;
+      console.error('Error refreshing labour ledger:', error);
     }
   };
 
@@ -360,27 +505,11 @@ const LabourLedgerTab = () => {
     refreshLedgerData();
   }, [selectedEmployeeId, currentWeekStart, dateRangeMode, customStartDate, customEndDate, selectedMonth]);
 
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (!document.hidden && selectedEmployeeId) {
-        refreshLedgerData();
-      }
-    };
-
-    const handleFocus = () => {
-      if (selectedEmployeeId) {
-        refreshLedgerData();
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', handleFocus);
-
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', handleFocus);
-    };
-  }, [selectedEmployeeId, currentWeekStart, dateRangeMode, customStartDate, customEndDate, selectedMonth]);
+  // Alt-tab back → silent revalidate, at most once a minute (no spinner, no blank).
+  useBackgroundRefresh(refreshLedgerData, {
+    enabled: Boolean(selectedEmployeeId),
+    deps: [selectedEmployeeId, currentWeekStart, dateRangeMode, customStartDate, customEndDate, selectedMonth],
+  });
 
   useEffect(() => {
     const unsubscribe = subscribeToEntity('voucher', ({ action, data }) => {
@@ -407,7 +536,9 @@ const LabourLedgerTab = () => {
   useEffect(() => {
     const unsubscribe = subscribeToEntity('labour_attendance', ({ action, data }) => {
       console.log('[LabourLedger] Attendance event received:', action, data);
-      if (data?.labour_id === selectedEmployeeId) {
+      // Sync broadcasts without a single labour_id — always revalidate so OT
+      // re-price from the machine lands on the open attendance card.
+      if (action === 'synced' || !data?.labour_id || data?.labour_id === selectedEmployeeId) {
         setTimeout(() => refreshLedgerData(), 100);
       }
     });
@@ -426,22 +557,12 @@ const LabourLedgerTab = () => {
     return () => unsubscribe();
   }, [selectedEmployeeId]);
 
-  useEffect(() => {
-    if (!selectedEmployeeId) return;
-
-    const pollInterval = setInterval(() => {
-      refreshLedgerData();
-    }, 3000);
-
-    return () => clearInterval(pollInterval);
-  }, [selectedEmployeeId, currentWeekStart, dateRangeMode, customStartDate, customEndDate, selectedMonth]);
-
   const getVoucherForDate = (date) => {
     return labourVouchers.filter((voucher) => voucher.voucher_date === date);
   };
 
   const getAttendanceStatus = (date) => {
-    return weekAttendance.find((attendance) => attendance.attendance_date === date);
+    return weekAttendance.find((attendance) => attendanceDay(attendance) === date);
   };
 
   const getVoucherDisplayMode = (voucher) => {
@@ -473,6 +594,9 @@ const LabourLedgerTab = () => {
         ...existingLedgerEntry,
         particulars,
         debit_amount: paymentAmount,
+        debit: paymentAmount,
+        credit_amount: 0,
+        credit: 0,
         notes: normalizedData.notes || '',
       };
       await dbOperations.update('labour_ledger_entries', existingLedgerEntry.id, updatedLedgerEntry);
@@ -500,6 +624,8 @@ const LabourLedgerTab = () => {
         particulars,
         debit_amount: paymentAmount,
         credit_amount: 0,
+        debit: paymentAmount,
+        credit: 0,
         payment_mode: '',
         notes: normalizedData.notes || '',
         entry_type: 'daily_earning',
@@ -544,11 +670,15 @@ const LabourLedgerTab = () => {
       await refreshLedgerData();
     } catch (error) {
       console.error('Error saving attendance:', error);
-      toast.error('Failed to update attendance');
+      toast.error(error?.detail || error?.message || 'Failed to update attendance');
     }
   };
 
   const handleQuickMarkAttendance = async (date, status) => {
+    if (isDateLocked(date)) {
+      toast.error(`This account is locked for ${monthLabel(date)}. Unlock to change attendance.`);
+      return;
+    }
     const quickData = {
       ...getDefaultAttendanceValues(status),
       notes: `Quick marked as ${status}`,
@@ -557,6 +687,10 @@ const LabourLedgerTab = () => {
   };
 
   const handleStartInlineEdit = (date) => {
+    if (isDateLocked(date)) {
+      toast.error(`This account is locked for ${monthLabel(date)}. Unlock to edit.`);
+      return;
+    }
     const attendance = getAttendanceStatus(date);
     setEditingRowDate(date);
     setEditingRowData(buildEditingRowData(attendance));
@@ -637,6 +771,8 @@ const LabourLedgerTab = () => {
         particulars: `Payment Voucher - ${voucherNo}`,
         debit_amount: 0,
         credit_amount: parseFloat(paymentData.amount),
+        debit: 0,
+        credit: parseFloat(paymentData.amount),
         payment_mode: paymentData.paymentMode,
         notes: paymentData.notes || `Week ${getWeekNumber(currentWeekStart)}`,
         entry_type: 'payment',
@@ -659,7 +795,7 @@ const LabourLedgerTab = () => {
       await refreshLedgerData();
     } catch (error) {
       console.error('Error creating voucher:', error);
-      toast.error('Failed to create payment voucher');
+      toast.error(error?.message || 'Failed to create payment voucher');
     }
   };
 
@@ -699,7 +835,8 @@ const LabourLedgerTab = () => {
   const uniqueAttendance = Array.from(
     weekAttendance
       .reduce((map, attendance) => {
-        if (!map.has(attendance.attendance_date)) map.set(attendance.attendance_date, attendance);
+        const day = attendanceDay(attendance);
+        if (day && !map.has(day)) map.set(day, attendance);
         return map;
       }, new Map())
       .values()
@@ -714,13 +851,55 @@ const LabourLedgerTab = () => {
   const openingBalanceTitle = hasPreviousBalanceHistory ? 'Net Previous Balance' : 'Opening Balance';
   const openingBalanceLabel = openingBalance > 0 ? 'Payable' : openingBalance < 0 ? 'Advance' : '';
   const netBalanceLabel = netBalance > 0 ? 'Payable' : netBalance < 0 ? 'Advance' : '';
+  const overtimeEnabled = !!(selectedEmployee?.overtime_enabled ?? selectedEmployee?.data_json?.overtime_enabled);
+  // Short-hours meter (non-OT employees, month view): machine short days + half days + leave.
+  const shortHoursTotal = overtimeEnabled
+    ? 0
+    : uniqueAttendance.reduce((sum, a) => sum + shortHoursOf(a), 0);
+  const shortHoursDeducted = uniqueAttendance.reduce(
+    (sum, a) => sum + (parseFloat(a.short_hours_deduction) || 0),
+    0
+  );
+  const showShortMeter = !overtimeEnabled && dateRangeMode === 'month';
 
   const summaryCards = (
-    <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+    <div className={`grid grid-cols-2 gap-4 ${showShortMeter ? 'md:grid-cols-6' : 'md:grid-cols-5'}`}>
       <div className="bg-green-50 dark:bg-green-900/20 p-3 rounded-lg border border-green-200 dark:border-green-800">
-        <p className="text-xs text-green-600 dark:text-green-400">Present Days</p>
+        <p className="text-xs text-green-600 dark:text-green-400">
+          Present Days
+          {overtimeEnabled ? (
+            <span className="ml-1 rounded px-1 text-[10px] font-semibold bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">OT</span>
+          ) : null}
+        </p>
         <p className="text-2xl font-bold text-green-900 dark:text-green-300">{presentDays}</p>
+        {overtimeEnabled ? (
+          <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-0.5">
+            OT {Number(totalOvertime || 0).toFixed(2)}h
+          </p>
+        ) : null}
       </div>
+      {showShortMeter ? (
+        <div
+          className={`p-3 rounded-lg border ${
+            shortHoursTotal > SHORT_HOURS_ALLOWANCE
+              ? 'bg-red-50 dark:bg-red-900/20 border-red-200 dark:border-red-800'
+              : 'bg-gray-50 dark:bg-gray-800/40 border-gray-200 dark:border-gray-700'
+          }`}
+          title="Machine IN/OUT se kam hours + half day + leave (9h count). 24h/month free, upar ka mahine ki last machine entry se deduct."
+        >
+          <p className={`text-xs ${shortHoursTotal > SHORT_HOURS_ALLOWANCE ? 'text-red-600 dark:text-red-400' : 'text-gray-600 dark:text-gray-400'}`}>
+            Short Hours
+          </p>
+          <p className={`text-xl font-bold ${shortHoursTotal > SHORT_HOURS_ALLOWANCE ? 'text-red-900 dark:text-red-300' : 'text-gray-900 dark:text-gray-200'}`}>
+            {shortHoursTotal.toFixed(1)} / {SHORT_HOURS_ALLOWANCE}h
+          </p>
+          {shortHoursDeducted > 0 ? (
+            <p className="text-[11px] text-red-600 dark:text-red-400">
+              −₹{shortHoursDeducted.toLocaleString('en-IN')} deducted
+            </p>
+          ) : null}
+        </div>
+      ) : null}
       <div className="bg-yellow-50 dark:bg-yellow-900/20 p-3 rounded-lg border border-yellow-200 dark:border-yellow-800">
         <p className="text-xs text-yellow-600 dark:text-yellow-400">{openingBalanceTitle}</p>
         <p className={`text-xl font-bold ${
@@ -795,6 +974,12 @@ const LabourLedgerTab = () => {
               <span className="text-gray-400 text-xs">{isPreview ? '-' : 'Not Marked'}</span>
             )}
           </td>
+          <td className={`px-2 py-1 text-center font-mono text-xs ${isPreview ? 'border dark:border-gray-600' : ''} dark:text-dark-text`}>
+            {(attendance?.login_time || '').slice(0, 5) || '—'}
+          </td>
+          <td className={`px-2 py-1 text-center font-mono text-xs ${isPreview ? 'border dark:border-gray-600' : ''} dark:text-dark-text`}>
+            {(attendance?.logout_time || '').slice(0, 5) || '—'}
+          </td>
           <td className={`px-2 py-1 text-right ${isPreview ? 'border dark:border-gray-600' : ''} dark:text-dark-text`}>
             {isEditing && !isPreview ? (
               <input
@@ -806,7 +991,9 @@ const LabourLedgerTab = () => {
                 className="w-20 ml-auto p-1 text-sm border rounded bg-transparent dark:border-gray-600 dark:text-dark-text text-right"
               />
             ) : (
-              attendance?.hours_worked || '-'
+              attendance?.hours_worked != null && attendance?.hours_worked !== ''
+                ? Number(attendance.hours_worked)
+                : '-'
             )}
           </td>
           <td className={`px-2 py-1 text-right ${isPreview ? 'border dark:border-gray-600' : ''} dark:text-dark-text`}>
@@ -819,8 +1006,14 @@ const LabourLedgerTab = () => {
                 min="0"
                 className="w-20 ml-auto p-1 text-sm border rounded bg-transparent dark:border-gray-600 dark:text-dark-text text-right"
               />
+            ) : attendance ? (
+              // 0 is valid — don't treat it as missing (old `x || '-'` hid real zeros).
+              // OT employees always show a number so the column looks live; others keep '-' at 0.
+              Number(attendance.overtime_hours) > 0 || overtimeEnabled
+                ? Number(attendance.overtime_hours || 0)
+                : '-'
             ) : (
-              attendance?.overtime_hours || '-'
+              '-'
             )}
           </td>
           <td className={`px-2 py-1 text-right font-semibold ${isPreview ? 'border dark:border-gray-600' : ''} dark:text-dark-text`}>
@@ -831,8 +1024,21 @@ const LabourLedgerTab = () => {
                 onChange={(e) => handleInlinePaymentChange(e.target.value)}
                 className="w-24 ml-auto p-1 text-sm border rounded bg-transparent dark:border-gray-600 dark:text-dark-text text-right"
               />
-            ) : attendance?.payment_amount ? (
-              `₹${parseFloat(attendance.payment_amount).toLocaleString('en-IN')}`
+            ) : attendance?.payment_amount || attendance?.short_hours_deduction ? (
+              <span
+                title={
+                  attendance?.short_hours_deduction
+                    ? `Base ₹${Number(attendance.base_payment || 0).toLocaleString('en-IN')} − short hours deduction ₹${Number(attendance.short_hours_deduction).toLocaleString('en-IN')} (${Number(attendance.short_hours_total || 0)}h short this month, ${SHORT_HOURS_ALLOWANCE}h free)`
+                    : undefined
+                }
+              >
+                ₹{parseFloat(attendance.payment_amount || 0).toLocaleString('en-IN')}
+                {attendance?.short_hours_deduction ? (
+                  <span className="block text-[10px] font-normal text-red-600 dark:text-red-400 leading-tight">
+                    −₹{Number(attendance.short_hours_deduction).toLocaleString('en-IN')} short hrs
+                  </span>
+                ) : null}
+              </span>
             ) : (
               '-'
             )}
@@ -896,6 +1102,7 @@ const LabourLedgerTab = () => {
                     variant="ghost"
                     className="p-1 text-green-600 hover:bg-green-100 dark:hover:bg-green-900/30"
                     title="Mark Present"
+                    disabled={isDateLocked(date)}
                     onClick={() => handleQuickMarkAttendance(date, 'present')}
                   >
                     <CheckCircle className="h-4 w-4" />
@@ -904,6 +1111,7 @@ const LabourLedgerTab = () => {
                     variant="ghost"
                     className="p-1 text-red-600 hover:bg-red-100 dark:hover:bg-red-900/30"
                     title="Mark Absent"
+                    disabled={isDateLocked(date)}
                     onClick={() => handleQuickMarkAttendance(date, 'absent')}
                   >
                     <XCircle className="h-4 w-4" />
@@ -912,6 +1120,7 @@ const LabourLedgerTab = () => {
                     variant="ghost"
                     className="p-1 text-blue-600 hover:bg-blue-100 dark:hover:bg-blue-900/30"
                     title="Edit Inline"
+                    disabled={isDateLocked(date)}
                     onClick={() => handleStartInlineEdit(date)}
                   >
                     <Edit className="h-4 w-4" />
@@ -941,13 +1150,13 @@ const LabourLedgerTab = () => {
               <Button
                 onClick={async () => {
                   try {
-                    const html2canvas = (await import('html2canvas')).default;
+                    const { html2canvasExport } = await import('@/utils/printHelpers');
                     const element = document.getElementById('attendance-card-preview');
                     if (!element) {
                       toast.error('Card content not found');
                       return;
                     }
-                    const canvas = await html2canvas(element, {
+                    const canvas = await html2canvasExport(element, {
                       scale: 2,
                       backgroundColor: '#ffffff',
                       logging: false,
@@ -1039,6 +1248,8 @@ const LabourLedgerTab = () => {
                     <th className="px-2 py-1 text-left font-semibold border dark:border-gray-600 dark:text-gray-300">Date</th>
                     <th className="px-2 py-1 text-left font-semibold border dark:border-gray-600 dark:text-gray-300">Day</th>
                     <th className="px-2 py-1 text-center font-semibold border dark:border-gray-600 dark:text-gray-300">Status</th>
+                    <th className="px-2 py-1 text-center font-semibold border dark:border-gray-600 dark:text-gray-300">IN</th>
+                    <th className="px-2 py-1 text-center font-semibold border dark:border-gray-600 dark:text-gray-300">OUT</th>
                     <th className="px-2 py-1 text-right font-semibold border dark:border-gray-600 dark:text-gray-300">Hours</th>
                     <th className="px-2 py-1 text-right font-semibold border dark:border-gray-600 dark:text-gray-300">OT Hours</th>
                     <th className="px-2 py-1 text-right font-semibold border dark:border-gray-600 dark:text-gray-300">Payment</th>
@@ -1049,7 +1260,7 @@ const LabourLedgerTab = () => {
                 <tbody>{renderAttendanceRows(true)}</tbody>
                 <tfoot className="bg-gray-100 dark:bg-gray-800 font-bold">
                   <tr>
-                    <td colSpan="3" className="px-2 py-1 border dark:border-gray-600 dark:text-dark-text">Total</td>
+                    <td colSpan="5" className="px-2 py-1 border dark:border-gray-600 dark:text-dark-text">Total</td>
                     <td className="px-2 py-1 border dark:border-gray-600 text-right dark:text-dark-text">
                       {totalHours}
                     </td>
@@ -1113,7 +1324,9 @@ const LabourLedgerTab = () => {
                 <option value="">-- Choose Employee --</option>
                 {employees.map(emp => (
                   <option key={emp.id} value={emp.id}>
-                    {emp.name} {emp.skill_type ? `(${emp.skill_type})` : ''}
+                    {emp.name}
+                    {emp.code ? ` [${emp.code}]` : ''}
+                    {emp.skill_type ? ` (${emp.skill_type})` : ''}
                   </option>
                 ))}
               </select>
@@ -1151,18 +1364,32 @@ const LabourLedgerTab = () => {
 
         {selectedEmployee && (
           <div className="mt-4 p-4 bg-blue-50 dark:bg-blue-900/20 rounded-lg border border-blue-200 dark:border-blue-800">
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
+            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4 text-sm">
               <div>
                 <p className="text-gray-600 dark:text-gray-400">Name</p>
                 <p className="font-semibold dark:text-dark-text">{selectedEmployee.name}</p>
               </div>
               <div>
-                <p className="text-gray-600 dark:text-gray-400">Phone</p>
-                <p className="font-semibold dark:text-dark-text">{selectedEmployee.phone || '-'}</p>
+                <p className="text-gray-600 dark:text-gray-400">Emp Code</p>
+                <p className="font-semibold font-mono dark:text-dark-text">{selectedEmployee.code || '—'}</p>
               </div>
               <div>
-                <p className="text-gray-600 dark:text-gray-400">Aadhaar</p>
-                <p className="font-semibold dark:text-dark-text">{selectedEmployee.aadhaar_number || '-'}</p>
+                <p className="text-gray-600 dark:text-gray-400">Device</p>
+                <p className="font-semibold dark:text-dark-text">
+                  {selectedEmployee.machine_model || (selectedEmployee.machine_mcid ? `Device #${selectedEmployee.machine_mcid}` : '—')}
+                </p>
+              </div>
+              <div>
+                <p className="text-gray-600 dark:text-gray-400">Last IN / OUT</p>
+                <p className="font-semibold font-mono text-xs dark:text-dark-text">
+                  {(selectedEmployee.last_login_time || '—').toString().slice(0, 5)}
+                  {' / '}
+                  {(selectedEmployee.last_logout_time || '—').toString().slice(0, 5)}
+                </p>
+              </div>
+              <div>
+                <p className="text-gray-600 dark:text-gray-400">Phone</p>
+                <p className="font-semibold dark:text-dark-text">{selectedEmployee.phone || '-'}</p>
               </div>
               <div>
                 <p className="text-gray-600 dark:text-gray-400">Daily Rate</p>
@@ -1188,17 +1415,17 @@ const LabourLedgerTab = () => {
                   : `Attendance Card (${new Date(customStartDate).toLocaleDateString('en-GB')} - ${new Date(customEndDate).toLocaleDateString('en-GB')})`
                 }
               </h3>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Button
                   onClick={async () => {
                     if (!selectedEmployee) { toast.error('Please select an employee first'); return; }
                     setIsCardPreviewOpen(true);
                     setTimeout(async () => {
                       try {
-                        const html2canvas = (await import('html2canvas')).default;
+                        const { html2canvasExport } = await import('@/utils/printHelpers');
                         const element = document.getElementById('attendance-card-preview');
                         if (!element) { toast.error('Card content not found'); return; }
-                        const canvas = await html2canvas(element, { scale: 2, backgroundColor: '#ffffff', logging: false, useCORS: true });
+                        const canvas = await html2canvasExport(element, { scale: 2, backgroundColor: '#ffffff', logging: false, useCORS: true });
                         canvas.toBlob((blob) => {
                           const url = URL.createObjectURL(blob);
                           const link = document.createElement('a');
@@ -1232,13 +1459,29 @@ const LabourLedgerTab = () => {
                   <Printer className="h-4 w-4 mr-2" />
                   Print Card
                 </Button>
+                <SendForApprovalButton
+                  buildPayload={() => ({
+                    request_type: 'leave_request',
+                    party_name: selectedEmployee?.name,
+                    reference_type: 'labour',
+                    reference_id: selectedEmployeeId || null,
+                    message: `Leave / attendance / labour card approval.\nEmployee: ${selectedEmployee?.name || '—'}\nPlease review weekly attendance / payment card.`,
+                  })}
+                />
                 <Button
                   onClick={() => setIsVoucherModalOpen(true)}
+                  disabled={accountMonthLocked}
                   className="bg-purple-600 hover:bg-purple-700 text-white"
                 >
                   <Receipt className="h-4 w-4 mr-2" />
                   Voucher
                 </Button>
+                <AccountPeriodLockButton
+                  partyType="labour"
+                  partyId={selectedEmployeeId}
+                  partyName={selectedEmployee?.name || ''}
+                  period={lockPeriod}
+                />
               </div>
             </div>
 
@@ -1251,6 +1494,8 @@ const LabourLedgerTab = () => {
                     <th className="px-2 py-1 text-left font-semibold dark:text-gray-300">Date</th>
                     <th className="px-2 py-1 text-left font-semibold dark:text-gray-300">Day</th>
                     <th className="px-2 py-1 text-center font-semibold dark:text-gray-300">Status</th>
+                    <th className="px-2 py-1 text-center font-semibold dark:text-gray-300">IN</th>
+                    <th className="px-2 py-1 text-center font-semibold dark:text-gray-300">OUT</th>
                     <th className="px-2 py-1 text-right font-semibold dark:text-gray-300">Hours</th>
                     <th className="px-2 py-1 text-right font-semibold dark:text-gray-300">OT Hours</th>
                     <th className="px-2 py-1 text-right font-semibold dark:text-gray-300">Payment</th>
@@ -1262,7 +1507,7 @@ const LabourLedgerTab = () => {
                 <tbody>{renderAttendanceRows(false)}</tbody>
                 <tfoot className="bg-gray-100 dark:bg-gray-800">
                   <tr>
-                    <td colSpan="3" className="px-2 py-1 font-semibold dark:text-dark-text">Total</td>
+                    <td colSpan="5" className="px-2 py-1 font-semibold dark:text-dark-text">Total</td>
                     <td className="px-2 py-1 text-right font-semibold dark:text-dark-text">
                       {totalHours}
                     </td>

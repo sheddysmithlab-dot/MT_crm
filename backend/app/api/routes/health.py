@@ -1,11 +1,14 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from sqlalchemy import text
 from sqlalchemy.orm import Session
-from fastapi import Depends
 import os
 
-from app.db.session import get_db
+from app.db.session import get_db, pool_status
 from app.core.config import settings
+from app.core.cache import ping_redis
+from app.core.perf_middleware import get_perf_stats
+from app.api.deps import get_current_user
+from app.db.models import User
 
 router = APIRouter()
 
@@ -38,4 +41,18 @@ def health(db: Session = Depends(get_db)):
         "build_id": os.getenv("BUILD_ID", "unknown"),
         "database": "ok" if db_ok else "error",
         "database_error": db_error,
+        "redis": ping_redis(),
+    }
+
+
+@router.get("/health/perf")
+def health_perf(_: User = Depends(get_current_user)):
+    """Authenticated performance snapshot — timing samples + pool + redis."""
+    return {
+        "success": True,
+        "build_id": os.getenv("BUILD_ID", "unknown"),
+        "redis": ping_redis(),
+        "pool": pool_status(),
+        "requests": get_perf_stats(),
+        "slow_threshold_ms": settings.PERF_SLOW_MS,
     }

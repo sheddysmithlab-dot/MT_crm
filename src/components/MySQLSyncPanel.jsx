@@ -8,9 +8,7 @@ const AUTO_SYNC_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 const STARTUP_PULL_DELAY_MS = 4000;           // 4 s after mount — let app stabilize
 
 async function flushCache() {
-  try {
-    if (window.cacheManager?.uploadNow) await window.cacheManager.uploadNow();
-  } catch {}
+  // C:/malwa-crm journal upload is disabled.
 }
 
 // Read the most common failure reason from syncQueue — checks BOTH failed

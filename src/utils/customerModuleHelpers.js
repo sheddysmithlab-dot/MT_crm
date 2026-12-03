@@ -465,10 +465,6 @@ export const getCustomerDocuments = async (customerId) => {
  */
 export const exportCustomerData = async (customerId) => {
   try {
-    if (!window.electron) {
-      throw new Error('Electron IPC not available');
-    }
-
     const data = await getCustomerWithRelations(customerId);
     const ledger = await getCustomerLedger(customerId);
 
@@ -478,12 +474,15 @@ export const exportCustomerData = async (customerId) => {
       exportedAt: new Date().toISOString()
     };
 
-    const result = await window.electron.invoke('backup.export', {
-      stores: [CUSTOMER_STORE, 'invoices', 'payments', 'jobs', 'estimates'],
-      filter: { customerId }
-    });
+    if (window.electron?.invoke) {
+      return await window.electron.invoke('backup.export', {
+        stores: [CUSTOMER_STORE, 'invoices', 'payments', 'jobs', 'estimates'],
+        filter: { customerId }
+      });
+    }
 
-    return result;
+    // Web: return payload for caller to download / use
+    return { success: true, data: exportData };
   } catch (error) {
     console.error('Failed to export customer data:', error);
     throw error;

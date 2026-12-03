@@ -1,0 +1,34 @@
+# Malwa Trolley — public_html root SEO + routing
+# Site files live in /website; CRM stays at /crm.
+
+DirectoryIndex index.html
+Options -Indexes
+RewriteEngine On
+
+# Force HTTPS
+RewriteCond %{HTTPS} !=on
+RewriteCond %{HTTP:X-Forwarded-Proto} !https
+RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
+
+# Prefer www canonical for marketing domain
+RewriteCond %{HTTP_HOST} ^malwatrolley\.com$ [NC]
+RewriteRule ^ https://www.malwatrolley.com%{REQUEST_URI} [L,R=301]
+
+# Keep CRM untouched
+RewriteRule ^crm(/|$) - [L]
+
+# Canonical: /website/... → /...
+RewriteCond %{THE_REQUEST} \s/+website/([^\s?]*) [NC]
+RewriteRule ^website/(.*)$ /$1 [R=301,L]
+
+# Avoid rewrite loop
+RewriteRule ^website(/|$) - [L]
+
+# Map apex requests into /website (transparent)
+RewriteRule ^(.*)$ website/$1 [L]
+
+<IfModule mod_headers.c>
+  Header set X-Content-Type-Options "nosniff"
+  Header set X-Frame-Options "SAMEORIGIN"
+  Header set Referrer-Policy "strict-origin-when-cross-origin"
+</IfModule>

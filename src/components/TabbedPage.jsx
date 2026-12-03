@@ -2,11 +2,12 @@ import { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
 
-const TabbedPage = ({ tabs, title, headerActions }) => {
+const TabbedPage = ({ tabs = [], title, headerActions, onTitleClick }) => {
   const [searchParams, setSearchParams] = useSearchParams();
-  const [activeTab, setActiveTab] = useState(tabs[0].id);
+  const [activeTab, setActiveTab] = useState(tabs[0]?.id);
 
   useEffect(() => {
+    if (!tabs.length) return;
     const tabParam = searchParams.get('tab');
     const validTab = tabs.find(t => t.id === tabParam);
     setActiveTab(validTab ? validTab.id : tabs[0].id);
@@ -22,8 +23,18 @@ const TabbedPage = ({ tabs, title, headerActions }) => {
     <div className="space-y-6">
        {title && (
             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between">
-                <h1 className="text-2xl font-bold text-brand-dark dark:text-dark-text mb-2 sm:mb-0">{title}</h1>
-                <div className="flex items-center space-x-2">{headerActions}</div>
+                <h1
+                  className={`text-2xl font-bold text-brand-dark dark:text-dark-text mb-2 sm:mb-0 ${
+                    onTitleClick ? 'select-none cursor-default' : ''
+                  }`}
+                  onClick={onTitleClick}
+                  onKeyDown={undefined}
+                >
+                  {title}
+                </h1>
+                <div className="flex items-center space-x-2">
+                  {typeof headerActions === 'function' ? headerActions(activeTab) : headerActions}
+                </div>
             </div>
         )}
         <motion.div

@@ -7,10 +7,39 @@ backend/.venv/
 
 # Secrets
 .env
+.env.ftp
+.env.ftp.website
+.env.docker
+.env.khategaon
+.env.local
+.env.production
 # Generated deploy copy of backend (source of truth is /backend)
 deploy/backend/
 backend/.env
+backend/mcp_server/.env
 deploy/backend/.env
+**/lead-api-config.php
+**/.api-backend-cache.json
+# Production data snapshots (customer financial data)
+backups/
+
+# WhatsApp capture media blobs
+backend/uploads/
+
+# Local SQLite / DB dumps (never push)
+*.db
+*.sqlite
+*.sqlite3
+backend/malwa_local.db
+
+# One-off repair backups / audit dumps with live financial data
+backend/scripts/_backup_*.json
+backend/scripts/_audit_*_out.txt
+backend/scripts/_compare_*_out.txt
+backend/scripts/_diff_*_out.txt
+backend/scripts/_repair_*.txt
+backend/scripts/_*_after.txt
+backend/scripts/_*_before*.txt
 
 # Build / IDE
 dist/

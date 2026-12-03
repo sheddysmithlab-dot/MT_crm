@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import useBackgroundRefresh from '@/hooks/useBackgroundRefresh';
 import { useLocation } from 'react-router-dom';
 import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
@@ -7,6 +8,7 @@ import { toast } from 'sonner';
 import { PlusCircle, Trash2, Edit, Search } from 'lucide-react';
 import { dbOperations } from '@/lib/db';
 import { broadcastDataChange } from '@/utils/dataSync';
+import { deleteLinkedVendorPayment, updateLinkedVendorPayment, upsertLinkedVendorPayment } from '@/utils/vendorPaymentSync';
 
 const VoucherForm = ({ voucher, onSave, onCancel, preselectedPayee }) => {
   const [formData, setFormData] = useState(
@@ -355,26 +357,8 @@ const Voucher = () => {
     }
   }, [location.search]);
 
-  // Auto-refresh when page becomes visible or focused
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (!document.hidden) {
-        loadVouchers();
-      }
-    };
-
-    const handleFocus = () => {
-      loadVouchers();
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', handleFocus);
-
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', handleFocus);
-    };
-  }, []);
+  // Silent, throttled background refresh when the tab regains focus
+  useBackgroundRefresh(() => loadVouchers());
 
   const loadCategories = async () => {
     try {
@@ -420,23 +404,32 @@ const Voucher = () => {
         id: editingVoucher?.id || `v_${Date.now()}`,
       };
 
+      if (voucherData.payee_type === 'vendor' && voucherData.payee_id) {
+        if (editingVoucher) {
+          await updateLinkedVendorPayment(editingVoucher.id, voucherRecord);
+          toast.success('Voucher updated successfully');
+        } else {
+          await upsertLinkedVendorPayment({
+            vendorId: voucherData.payee_id,
+            vendorName: voucherData.payee_name || '',
+            date: voucherData.voucher_date,
+            amount: voucherData.amount,
+            paymentMode: voucherData.payment_mode || 'cash',
+            particulars: voucherData.particulars || `Payment - ${voucherNo}`,
+            notes: voucherData.notes || '',
+            voucherNo,
+          });
+          toast.success('Voucher saved and locked to vendor ledger');
+        }
+        setIsModalOpen(false);
+        setEditingVoucher(null);
+        loadVouchers();
+        return;
+      }
+
       if (editingVoucher) {
         await dbOperations.update('vouchers', editingVoucher.id, voucherRecord);
-        
-        // Update associated ledger entry
-        if (voucherData.payee_type === 'vendor' && voucherData.payee_id) {
-          const vendorLedger = await dbOperations.getAll('vendor_ledger_entries');
-          const entry = vendorLedger.find(e => e.reference_id === editingVoucher.id && e.reference_type === 'voucher');
-          if (entry) {
-            await dbOperations.update('vendor_ledger_entries', entry.id, {
-              ...entry,
-              entry_date: voucherData.voucher_date,
-              particulars: voucherData.particulars,
-              debit_amount: parseFloat(voucherData.amount),
-              credit_amount: 0,
-            });
-          }
-        } else if (voucherData.payee_type === 'labour' && voucherData.payee_id) {
+        if (voucherData.payee_type === 'labour' && voucherData.payee_id) {
           const labourLedger = await dbOperations.getAll('labour_ledger_entries');
           const entry = labourLedger.find(e => e.reference_id === editingVoucher.id && e.reference_type === 'voucher');
           if (entry) {
@@ -444,8 +437,11 @@ const Voucher = () => {
               ...entry,
               entry_date: voucherData.voucher_date,
               particulars: voucherData.particulars,
-              debit_amount: parseFloat(voucherData.amount),
+              debit_amount: parseFloat(voucherData.amount) || 0,
               credit_amount: 0,
+              debit: parseFloat(voucherData.amount) || 0,
+              credit: 0,
+              payment_mode: voucherData.payment_mode || entry.payment_mode || '',
             });
           }
         } else if (voucherData.payee_type === 'supplier' && voucherData.payee_id) {
@@ -456,33 +452,18 @@ const Voucher = () => {
               ...entry,
               entry_date: voucherData.voucher_date,
               particulars: voucherData.particulars,
-              debit_amount: parseFloat(voucherData.amount),
+              debit_amount: parseFloat(voucherData.amount) || 0,
               credit_amount: 0,
+              debit: parseFloat(voucherData.amount) || 0,
+              credit: 0,
+              payment_mode: voucherData.payment_mode || entry.payment_mode || '',
             });
           }
         }
-        
         toast.success('Voucher updated successfully');
       } else {
         await dbOperations.insert('vouchers', voucherRecord);
-
-        // Create ledger entry based on payee type
-        if (voucherData.payee_type === 'vendor' && voucherData.payee_id) {
-          await dbOperations.insert('vendor_ledger_entries', {
-            id: `vle_${Date.now()}`,
-            vendor_id: voucherData.payee_id,
-            entry_date: voucherData.voucher_date,
-            particulars: voucherData.particulars || `Payment - ${voucherNo}`,
-            category: 'Payment',
-            reference_no: voucherNo,
-            reference_type: 'voucher',
-            reference_id: voucherRecord.id,
-            debit_amount: parseFloat(voucherData.amount),
-            credit_amount: 0,
-            entry_type: 'payment',
-            created_at: new Date().toISOString(),
-          });
-        } else if (voucherData.payee_type === 'labour' && voucherData.payee_id) {
+        if (voucherData.payee_type === 'labour' && voucherData.payee_id) {
           await dbOperations.insert('labour_ledger_entries', {
             id: `lle_${Date.now()}`,
             labour_id: voucherData.payee_id,
@@ -492,8 +473,11 @@ const Voucher = () => {
             reference_no: voucherNo,
             reference_type: 'voucher',
             reference_id: voucherRecord.id,
-            debit_amount: parseFloat(voucherData.amount),
+            debit_amount: parseFloat(voucherData.amount) || 0,
             credit_amount: 0,
+            debit: parseFloat(voucherData.amount) || 0,
+            credit: 0,
+            payment_mode: voucherData.payment_mode || '',
             entry_type: 'payment',
             created_at: new Date().toISOString(),
           });
@@ -513,11 +497,8 @@ const Voucher = () => {
             created_at: new Date().toISOString(),
           });
         }
-
         toast.success('Voucher saved successfully');
-        
-        // Broadcast data change
-        broadcastDataChange('voucher', editingVoucher ? 'updated' : 'created', {
+        broadcastDataChange('voucher', 'created', {
           voucher: voucherRecord,
           payee_type: voucherData.payee_type,
           payee_id: voucherData.payee_id
@@ -539,26 +520,21 @@ const Voucher = () => {
     try {
       const voucher = vouchers.find(v => v.id === id);
       
-      // Delete the voucher
-      await dbOperations.delete('vouchers', id);
-      
-      // Delete associated ledger entries
-      if (voucher) {
-        if (voucher.payee_type === 'vendor') {
-          const vendorLedger = await dbOperations.getAll('vendor_ledger_entries');
-          const entry = vendorLedger.find(e => e.reference_id === id && e.reference_type === 'voucher');
-          if (entry) await dbOperations.delete('vendor_ledger_entries', entry.id);
-        } else if (voucher.payee_type === 'labour') {
+      if (voucher?.payee_type === 'vendor') {
+        await deleteLinkedVendorPayment({ voucherId: id });
+      } else {
+        await dbOperations.delete('vouchers', id);
+        if (voucher?.payee_type === 'labour') {
           const labourLedger = await dbOperations.getAll('labour_ledger_entries');
           const entry = labourLedger.find(e => e.reference_id === id && e.reference_type === 'voucher');
           if (entry) await dbOperations.delete('labour_ledger_entries', entry.id);
-        } else if (voucher.payee_type === 'supplier') {
+        } else if (voucher?.payee_type === 'supplier') {
           const supplierLedger = await dbOperations.getAll('supplier_ledger_entries');
           const entry = supplierLedger.find(e => e.reference_id === id && e.reference_type === 'voucher');
           if (entry) await dbOperations.delete('supplier_ledger_entries', entry.id);
         }
       }
-      
+
       toast.success('Voucher and related entries deleted successfully');
       
       // Broadcast data change
@@ -697,7 +673,7 @@ const Voucher = () => {
         )}
 
         {/* Vouchers Table */}
-        {loading ? (
+        {loading && !vouchers.length ? (
           <div className="text-center py-4">
             <p className="text-gray-500 dark:text-gray-400">Loading...</p>
           </div>

@@ -14,7 +14,6 @@ import {
   linkVendorInvoiceToJob,
   uploadVendorDocument
 } from '@/utils/vendorModuleHelpers';
-import { apiListOrLocal, apiSaveEntity, apiDeleteEntity } from '@/utils/apiEntityStore';
 import { writeDesktopJson } from '@/utils/desktopFileWrite';
 
 const useVendorStore = create((set, get) => ({
@@ -29,8 +28,12 @@ const useVendorStore = create((set, get) => ({
 
   fetchVendors: async () => {
     try {
-      set({ loading: true, error: null });
-      const data = await apiListOrLocal('vendors', () => dbOperations.getAll('vendors'));
+      set((s) => ({ loading: !(s.vendors && s.vendors.length), error: null }));
+      // Single gateway: dbOperations (Dexie local-first + API mirror in lib/db)
+      let data = await dbOperations.getAll('vendors');
+      if (!data?.length) {
+        data = await dbOperations.getAll('vendors', { forceRefresh: true });
+      }
       // Sort by created_at descending (newest first)
       const sorted = (data || []).sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
       set({ vendors: sorted, loading: false });
@@ -100,20 +103,12 @@ const useVendorStore = create((set, get) => ({
       };
 
       const data = await dbOperations.insert('vendors', newVendor);
-
-      if (data && parseFloat(data.opening_balance) !== 0) {
-        await dbOperations.insert('vendor_ledger_entries', {
-          vendor_id: data.id,
-          entry_date: new Date().toISOString().split('T')[0],
-          particulars: 'Opening Balance',
-          ref_type: 'opening',
-          debit: parseFloat(data.opening_balance),
-          credit: 0,
-        });
-      }
+      // Opening stays on the vendor record only. A second ledger debit used to
+      // cancel it (balance = opening + credit - debit), so the next month's
+      // Previous Balance dropped by the whole opening.
 
       // Save to backend file
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         try {
           const allVendors = await dbOperations.getAll('vendors');
           await writeDesktopJson(
@@ -153,7 +148,7 @@ const useVendorStore = create((set, get) => ({
       });
 
       // Save to backend file
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         try {
           const allVendors = await dbOperations.getAll('vendors');
           await writeDesktopJson(
@@ -185,7 +180,7 @@ const useVendorStore = create((set, get) => ({
       await dbOperations.delete('vendors', vendorId);
 
       // Save to backend file
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         try {
           const allVendors = await dbOperations.getAll('vendors');
           await writeDesktopJson(

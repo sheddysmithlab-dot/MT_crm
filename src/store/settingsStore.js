@@ -15,12 +15,94 @@ import {
   updateSequence,
   getCurrentSequence
 } from '@/utils/settingsModuleHelpers';
+import { isApiModeEnabled } from '@/api/client';
+
+const COMPANY_LOCAL_KEY = 'malwa_company_master_v1';
+const GENERAL_LOCAL_KEY = 'malwa_general_setting_v1';
+
+function newSettingsId() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+  return `set_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+}
+
+/** Persist JSON settings without requiring Electron (web CRM). */
+async function saveSettingsPayload({ localKey, filePath, data, settingsKey, category }) {
+  try {
+    localStorage.setItem(localKey, JSON.stringify(data));
+  } catch (e) {
+    console.warn('[settings] localStorage save failed', localKey, e);
+  }
+
+  // MySQL via API / Dexie meta table (best-effort; no dedicated settings store)
+  if (isApiModeEnabled()) {
+    try {
+      const { dbOperations } = await import('@/lib/db');
+      const id = `settings_${settingsKey}`;
+      const now = new Date().toISOString();
+      const existing = await dbOperations.getById('meta', id).catch(() => null);
+      const payload = {
+        id,
+        key: settingsKey,
+        category: category || 'settings',
+        value: data,
+        data_json: typeof data === 'object' ? data : { value: data },
+        updated_at: now,
+        created_at: existing?.created_at || now,
+      };
+      if (existing?.id) {
+        await dbOperations.update('meta', id, payload);
+      } else {
+        await dbOperations.insert('meta', payload);
+      }
+    } catch (e) {
+      console.warn('[settings] API/Dexie save failed (local kept):', e?.message || e);
+    }
+  }
+
+  // Desktop Electron file mirror is off — settings stay in localStorage / MySQL.
+  void filePath;
+
+  return { success: true };
+}
+
+async function loadSettingsPayload({ localKey, settingsKey }) {
+  // 1) API / Dexie meta
+  if (isApiModeEnabled()) {
+    try {
+      const { dbOperations } = await import('@/lib/db');
+      const existing = await dbOperations.getById('meta', `settings_${settingsKey}`).catch(() => null);
+      if (existing) {
+        const data = existing.value ?? existing.data_json ?? null;
+        if (data && typeof data === 'object') return { success: true, data };
+        if (typeof data === 'string') {
+          try {
+            return { success: true, data: JSON.parse(data) };
+          } catch {
+            /* fall through */
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('[settings] API/Dexie load failed:', e?.message || e);
+    }
+  }
+
+  // 2) localStorage (C:/malwa-crm file mirror is off)
+  try {
+    const raw = localStorage.getItem(localKey);
+    if (raw) return { success: true, data: JSON.parse(raw) };
+  } catch {
+    /* ignore */
+  }
+
+  return { success: false, error: 'Not found' };
+}
 
 const useSettingsStore = create(
   persist(
     (set, get) => ({
       generalSettings: {
-        themeMode: 'system',
+        themeMode: 'light',
         selectedTheme: 'theme2',
         language: 'English',
         financialYear: 'Apr-Mar',
@@ -173,15 +255,15 @@ const useSettingsStore = create(
       // General Settings
       saveGeneralSetting: async (data) => {
         try {
-          if (window.electron?.fs?.writeFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/General/general_setting.json';
-            const result = await window.electron.fs.writeFile(filePath, JSON.stringify(data, null, 2));
-            if (result.success) {
-              set({ generalSettings: data });
-              return { success: true };
-            }
-          }
-          return { success: false, error: 'Electron not available' };
+          const result = await saveSettingsPayload({
+            localKey: GENERAL_LOCAL_KEY,
+            filePath: 'C:/malwa-crm/Data_base/settings/General/general_setting.json',
+            data,
+            settingsKey: 'general_setting',
+            category: 'general',
+          });
+          if (result.success) set({ generalSettings: data });
+          return result;
         } catch (error) {
           console.error('Error saving general setting:', error);
           return { success: false, error: error.message };
@@ -190,16 +272,15 @@ const useSettingsStore = create(
 
       loadGeneralSetting: async () => {
         try {
-          if (window.electron?.fs?.readFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/General/general_setting.json';
-            const result = await window.electron.fs.readFile(filePath);
-            if (result.success && result.data) {
-              const data = JSON.parse(result.data);
-              set({ generalSettings: data });
-              return { success: true, data };
-            }
+          const result = await loadSettingsPayload({
+            localKey: GENERAL_LOCAL_KEY,
+            filePath: 'C:/malwa-crm/Data_base/settings/General/general_setting.json',
+            settingsKey: 'general_setting',
+          });
+          if (result.success && result.data) {
+            set({ generalSettings: result.data });
           }
-          return { success: false, error: 'File not found' };
+          return result;
         } catch (error) {
           console.error('Error loading general setting:', error);
           return { success: false, error: error.message };
@@ -209,12 +290,13 @@ const useSettingsStore = create(
       // User Profile (My Profile)
       saveUserProfile: async (userId, profileData) => {
         try {
-          if (window.electron?.fs?.writeFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/My_Profile/user_data.json';
-            const result = await window.electron.fs.writeFile(filePath, JSON.stringify(profileData, null, 2));
-            return { success: result.success };
-          }
-          return { success: false, error: 'Electron not available' };
+          return await saveSettingsPayload({
+            localKey: `malwa_user_profile_${userId || 'default'}_v1`,
+            filePath: 'C:/malwa-crm/Data_base/settings/My_Profile/user_data.json',
+            data: profileData,
+            settingsKey: `user_profile_${userId || 'default'}`,
+            category: 'profile',
+          });
         } catch (error) {
           console.error('Error saving user profile:', error);
           return { success: false, error: error.message };
@@ -223,14 +305,11 @@ const useSettingsStore = create(
 
       loadUserProfile: async (userId) => {
         try {
-          if (window.electron?.fs?.readFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/My_Profile/user_data.json';
-            const result = await window.electron.fs.readFile(filePath);
-            if (result.success && result.data) {
-              return { success: true, data: JSON.parse(result.data) };
-            }
-          }
-          return { success: false, error: 'File not found' };
+          return await loadSettingsPayload({
+            localKey: `malwa_user_profile_${userId || 'default'}_v1`,
+            filePath: 'C:/malwa-crm/Data_base/settings/My_Profile/user_data.json',
+            settingsKey: `user_profile_${userId || 'default'}`,
+          });
         } catch (error) {
           console.error('Error loading user profile:', error);
           return { success: false, error: error.message };
@@ -239,12 +318,13 @@ const useSettingsStore = create(
 
       saveUserImage: async (userId, imageData) => {
         try {
-          if (window.electron?.fs?.writeFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/My_Profile/user_image.json';
-            const result = await window.electron.fs.writeFile(filePath, JSON.stringify({ userId, imageData }, null, 2));
-            return { success: result.success };
-          }
-          return { success: false, error: 'Electron not available' };
+          return await saveSettingsPayload({
+            localKey: `malwa_user_image_${userId || 'default'}_v1`,
+            filePath: 'C:/malwa-crm/Data_base/settings/My_Profile/user_image.json',
+            data: { userId, imageData },
+            settingsKey: `user_image_${userId || 'default'}`,
+            category: 'profile',
+          });
         } catch (error) {
           console.error('Error saving user image:', error);
           return { success: false, error: error.message };
@@ -253,14 +333,11 @@ const useSettingsStore = create(
 
       loadUserImage: async (userId) => {
         try {
-          if (window.electron?.fs?.readFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/My_Profile/user_image.json';
-            const result = await window.electron.fs.readFile(filePath);
-            if (result.success && result.data) {
-              return { success: true, data: JSON.parse(result.data) };
-            }
-          }
-          return { success: false, error: 'File not found' };
+          return await loadSettingsPayload({
+            localKey: `malwa_user_image_${userId || 'default'}_v1`,
+            filePath: 'C:/malwa-crm/Data_base/settings/My_Profile/user_image.json',
+            settingsKey: `user_image_${userId || 'default'}`,
+          });
         } catch (error) {
           console.error('Error loading user image:', error);
           return { success: false, error: error.message };
@@ -270,12 +347,13 @@ const useSettingsStore = create(
       // Company Master
       saveCompanyMaster: async (data) => {
         try {
-          if (window.electron?.fs?.writeFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/Company_Master/company_master.json';
-            const result = await window.electron.fs.writeFile(filePath, JSON.stringify(data, null, 2));
-            return { success: result.success };
-          }
-          return { success: false, error: 'Electron not available' };
+          return await saveSettingsPayload({
+            localKey: COMPANY_LOCAL_KEY,
+            filePath: 'C:/malwa-crm/Data_base/settings/Company_Master/company_master.json',
+            data,
+            settingsKey: 'company_master',
+            category: 'company',
+          });
         } catch (error) {
           console.error('Error saving company master:', error);
           return { success: false, error: error.message };
@@ -284,14 +362,11 @@ const useSettingsStore = create(
 
       loadCompanyMaster: async () => {
         try {
-          if (window.electron?.fs?.readFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/Company_Master/company_master.json';
-            const result = await window.electron.fs.readFile(filePath);
-            if (result.success && result.data) {
-              return { success: true, data: JSON.parse(result.data) };
-            }
-          }
-          return { success: false, error: 'File not found' };
+          return await loadSettingsPayload({
+            localKey: COMPANY_LOCAL_KEY,
+            filePath: 'C:/malwa-crm/Data_base/settings/Company_Master/company_master.json',
+            settingsKey: 'company_master',
+          });
         } catch (error) {
           console.error('Error loading company master:', error);
           return { success: false, error: error.message };
@@ -301,12 +376,13 @@ const useSettingsStore = create(
       // Rate List Memory
       saveRateListMemory: async (data) => {
         try {
-          if (window.electron?.fs?.writeFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/Rate_List_Memory/rate_list_memory.json';
-            const result = await window.electron.fs.writeFile(filePath, JSON.stringify(data, null, 2));
-            return { success: result.success };
-          }
-          return { success: false, error: 'Electron not available' };
+          return await saveSettingsPayload({
+            localKey: 'malwa_rate_list_memory_v1',
+            filePath: 'C:/malwa-crm/Data_base/settings/Rate_List_Memory/rate_list_memory.json',
+            data,
+            settingsKey: 'rate_list_memory',
+            category: 'settings',
+          });
         } catch (error) {
           console.error('Error saving rate list memory:', error);
           return { success: false, error: error.message };
@@ -315,14 +391,11 @@ const useSettingsStore = create(
 
       loadRateListMemory: async () => {
         try {
-          if (window.electron?.fs?.readFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/Rate_List_Memory/rate_list_memory.json';
-            const result = await window.electron.fs.readFile(filePath);
-            if (result.success && result.data) {
-              return { success: true, data: JSON.parse(result.data) };
-            }
-          }
-          return { success: false, error: 'File not found' };
+          return await loadSettingsPayload({
+            localKey: 'malwa_rate_list_memory_v1',
+            filePath: 'C:/malwa-crm/Data_base/settings/Rate_List_Memory/rate_list_memory.json',
+            settingsKey: 'rate_list_memory',
+          });
         } catch (error) {
           console.error('Error loading rate list memory:', error);
           return { success: false, error: error.message };
@@ -332,12 +405,13 @@ const useSettingsStore = create(
       // User Management
       saveUsers: async (users) => {
         try {
-          if (window.electron?.fs?.writeFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/User_Management/users.json';
-            const result = await window.electron.fs.writeFile(filePath, JSON.stringify(users, null, 2));
-            return { success: result.success };
-          }
-          return { success: false, error: 'Electron not available' };
+          return await saveSettingsPayload({
+            localKey: 'malwa_users_v1',
+            filePath: 'C:/malwa-crm/Data_base/settings/User_Management/users.json',
+            data: users,
+            settingsKey: 'users',
+            category: 'users',
+          });
         } catch (error) {
           console.error('Error saving users:', error);
           return { success: false, error: error.message };
@@ -347,11 +421,17 @@ const useSettingsStore = create(
       // Create individual user JSON file with complete credentials and permissions
       createUserFile: async (userData) => {
         try {
-          if (window.electron?.fs?.createUserFile) {
-            const result = await window.electron.fs.createUserFile(userData);
-            return result;
+          if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.createUserFile)) {
+            return await window.electron.fs.createUserFile(userData);
           }
-          return { success: false, error: 'Electron not available' };
+          const userId = userData?.id || userData?.userId || 'unknown';
+          return await saveSettingsPayload({
+            localKey: `malwa_user_file_${userId}_v1`,
+            filePath: `C:/malwa-crm/Data_base/settings/User_Management/user_${userId}.json`,
+            data: userData,
+            settingsKey: `user_file_${userId}`,
+            category: 'users',
+          });
         } catch (error) {
           console.error('Error creating user file:', error);
           return { success: false, error: error.message };
@@ -361,11 +441,14 @@ const useSettingsStore = create(
       // Load user data from individual JSON file
       loadUserFile: async (userId) => {
         try {
-          if (window.electron?.fs?.loadUserFile) {
-            const result = await window.electron.fs.loadUserFile(userId);
-            return result;
+          if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.loadUserFile)) {
+            return await window.electron.fs.loadUserFile(userId);
           }
-          return { success: false, error: 'Electron not available' };
+          return await loadSettingsPayload({
+            localKey: `malwa_user_file_${userId}_v1`,
+            filePath: `C:/malwa-crm/Data_base/settings/User_Management/user_${userId}.json`,
+            settingsKey: `user_file_${userId}`,
+          });
         } catch (error) {
           console.error('Error loading user file:', error);
           return { success: false, error: error.message };
@@ -374,14 +457,11 @@ const useSettingsStore = create(
 
       loadUsers: async () => {
         try {
-          if (window.electron?.fs?.readFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/User_Management/users.json';
-            const result = await window.electron.fs.readFile(filePath);
-            if (result.success && result.data) {
-              return { success: true, data: JSON.parse(result.data) };
-            }
-          }
-          return { success: false, error: 'File not found' };
+          return await loadSettingsPayload({
+            localKey: 'malwa_users_v1',
+            filePath: 'C:/malwa-crm/Data_base/settings/User_Management/users.json',
+            settingsKey: 'users',
+          });
         } catch (error) {
           console.error('Error loading users:', error);
           return { success: false, error: error.message };
@@ -390,12 +470,13 @@ const useSettingsStore = create(
 
       saveRoles: async (roles) => {
         try {
-          if (window.electron?.fs?.writeFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/User_Management/roles.json';
-            const result = await window.electron.fs.writeFile(filePath, JSON.stringify(roles, null, 2));
-            return { success: result.success };
-          }
-          return { success: false, error: 'Electron not available' };
+          return await saveSettingsPayload({
+            localKey: 'malwa_roles_v1',
+            filePath: 'C:/malwa-crm/Data_base/settings/User_Management/roles.json',
+            data: roles,
+            settingsKey: 'roles',
+            category: 'users',
+          });
         } catch (error) {
           console.error('Error saving roles:', error);
           return { success: false, error: error.message };
@@ -404,14 +485,11 @@ const useSettingsStore = create(
 
       loadRoles: async () => {
         try {
-          if (window.electron?.fs?.readFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/User_Management/roles.json';
-            const result = await window.electron.fs.readFile(filePath);
-            if (result.success && result.data) {
-              return { success: true, data: JSON.parse(result.data) };
-            }
-          }
-          return { success: false, error: 'File not found' };
+          return await loadSettingsPayload({
+            localKey: 'malwa_roles_v1',
+            filePath: 'C:/malwa-crm/Data_base/settings/User_Management/roles.json',
+            settingsKey: 'roles',
+          });
         } catch (error) {
           console.error('Error loading roles:', error);
           return { success: false, error: error.message };
@@ -420,12 +498,13 @@ const useSettingsStore = create(
 
       saveUserPermissions: async (permissions) => {
         try {
-          if (window.electron?.fs?.writeFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/User_Management/user_permissions.json';
-            const result = await window.electron.fs.writeFile(filePath, JSON.stringify(permissions, null, 2));
-            return { success: result.success };
-          }
-          return { success: false, error: 'Electron not available' };
+          return await saveSettingsPayload({
+            localKey: 'malwa_user_permissions_v1',
+            filePath: 'C:/malwa-crm/Data_base/settings/User_Management/user_permissions.json',
+            data: permissions,
+            settingsKey: 'user_permissions',
+            category: 'users',
+          });
         } catch (error) {
           console.error('Error saving user permissions:', error);
           return { success: false, error: error.message };
@@ -434,14 +513,11 @@ const useSettingsStore = create(
 
       loadUserPermissions: async () => {
         try {
-          if (window.electron?.fs?.readFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/User_Management/user_permissions.json';
-            const result = await window.electron.fs.readFile(filePath);
-            if (result.success && result.data) {
-              return { success: true, data: JSON.parse(result.data) };
-            }
-          }
-          return { success: false, error: 'File not found' };
+          return await loadSettingsPayload({
+            localKey: 'malwa_user_permissions_v1',
+            filePath: 'C:/malwa-crm/Data_base/settings/User_Management/user_permissions.json',
+            settingsKey: 'user_permissions',
+          });
         } catch (error) {
           console.error('Error loading user permissions:', error);
           return { success: false, error: error.message };
@@ -451,12 +527,27 @@ const useSettingsStore = create(
       // Save individual user page access
       saveUserPageAccess: async (pageAccessData) => {
         try {
-          if (window.electron?.fs?.writeFile) {
-            const filePath = `C:/malwa-crm/Data_base/settings/User_Management/page_access_${pageAccessData.userId}.json`;
-            const result = await window.electron.fs.writeFile(filePath, JSON.stringify(pageAccessData, null, 2));
-            return { success: result.success };
+          const userId = pageAccessData?.userId || 'unknown';
+          const result = await saveSettingsPayload({
+            localKey: `malwa_page_access_${userId}_v1`,
+            filePath: `C:/malwa-crm/Data_base/settings/User_Management/page_access_${userId}.json`,
+            data: pageAccessData,
+            settingsKey: `page_access_${userId}`,
+            category: 'users',
+          });
+          // Keep an index of page-access keys for web load-all
+          try {
+            const indexKey = 'malwa_page_access_index_v1';
+            const raw = localStorage.getItem(indexKey);
+            const list = raw ? JSON.parse(raw) : [];
+            if (!list.includes(userId)) {
+              list.push(userId);
+              localStorage.setItem(indexKey, JSON.stringify(list));
+            }
+          } catch {
+            /* ignore */
           }
-          return { success: false, error: 'Electron not available' };
+          return result;
         } catch (error) {
           console.error('Error saving user page access:', error);
           return { success: false, error: error.message };
@@ -466,7 +557,7 @@ const useSettingsStore = create(
       // Load all user page access files
       loadAllUserPageAccess: async () => {
         try {
-          if (window.electron?.fs?.listDir) {
+          if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.listDir)) {
             const dirPath = 'C:/malwa-crm/Data_base/settings/User_Management';
             const result = await window.electron.fs.listDir(dirPath);
             if (result.success && result.files) {
@@ -484,7 +575,23 @@ const useSettingsStore = create(
               return { success: true, data: allPageAccess };
             }
           }
-          return { success: false, error: 'Electron not available' };
+          // Web: load from localStorage index
+          const allPageAccess = [];
+          try {
+            const raw = localStorage.getItem('malwa_page_access_index_v1');
+            const userIds = raw ? JSON.parse(raw) : [];
+            for (const userId of userIds) {
+              const loaded = await loadSettingsPayload({
+                localKey: `malwa_page_access_${userId}_v1`,
+                filePath: `C:/malwa-crm/Data_base/settings/User_Management/page_access_${userId}.json`,
+                settingsKey: `page_access_${userId}`,
+              });
+              if (loaded.success && loaded.data) allPageAccess.push(loaded.data);
+            }
+          } catch {
+            /* ignore */
+          }
+          return { success: true, data: allPageAccess };
         } catch (error) {
           console.error('Error loading all user page access:', error);
           return { success: false, error: error.message };
@@ -494,12 +601,13 @@ const useSettingsStore = create(
       // Security Settings
       savePinTime: async (data) => {
         try {
-          if (window.electron?.fs?.writeFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/Security/Pin_time.json';
-            const result = await window.electron.fs.writeFile(filePath, JSON.stringify(data, null, 2));
-            return { success: result.success };
-          }
-          return { success: false, error: 'Electron not available' };
+          return await saveSettingsPayload({
+            localKey: 'malwa_pin_time_v1',
+            filePath: 'C:/malwa-crm/Data_base/settings/Security/Pin_time.json',
+            data,
+            settingsKey: 'pin_time',
+            category: 'security',
+          });
         } catch (error) {
           console.error('Error saving pin time:', error);
           return { success: false, error: error.message };
@@ -508,14 +616,11 @@ const useSettingsStore = create(
 
       loadPinTime: async () => {
         try {
-          if (window.electron?.fs?.readFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/Security/Pin_time.json';
-            const result = await window.electron.fs.readFile(filePath);
-            if (result.success && result.data) {
-              return { success: true, data: JSON.parse(result.data) };
-            }
-          }
-          return { success: false, error: 'File not found' };
+          return await loadSettingsPayload({
+            localKey: 'malwa_pin_time_v1',
+            filePath: 'C:/malwa-crm/Data_base/settings/Security/Pin_time.json',
+            settingsKey: 'pin_time',
+          });
         } catch (error) {
           console.error('Error loading pin time:', error);
           return { success: false, error: error.message };
@@ -525,12 +630,13 @@ const useSettingsStore = create(
       // User Login Limited Access
       saveUserLimitedAccess: async (data) => {
         try {
-          if (window.electron?.fs?.writeFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/User_Login/user_limited_access.json';
-            const result = await window.electron.fs.writeFile(filePath, JSON.stringify(data, null, 2));
-            return { success: result.success };
-          }
-          return { success: false, error: 'Electron not available' };
+          return await saveSettingsPayload({
+            localKey: 'malwa_user_limited_access_v1',
+            filePath: 'C:/malwa-crm/Data_base/settings/User_Login/user_limited_access.json',
+            data,
+            settingsKey: 'user_limited_access',
+            category: 'security',
+          });
         } catch (error) {
           console.error('Error saving user limited access:', error);
           return { success: false, error: error.message };
@@ -539,14 +645,11 @@ const useSettingsStore = create(
 
       loadUserLimitedAccess: async () => {
         try {
-          if (window.electron?.fs?.readFile) {
-            const filePath = 'C:/malwa-crm/Data_base/settings/User_Login/user_limited_access.json';
-            const result = await window.electron.fs.readFile(filePath);
-            if (result.success && result.data) {
-              return { success: true, data: JSON.parse(result.data) };
-            }
-          }
-          return { success: false, error: 'File not found' };
+          return await loadSettingsPayload({
+            localKey: 'malwa_user_limited_access_v1',
+            filePath: 'C:/malwa-crm/Data_base/settings/User_Login/user_limited_access.json',
+            settingsKey: 'user_limited_access',
+          });
         } catch (error) {
           console.error('Error loading user limited access:', error);
           return { success: false, error: error.message };
@@ -555,7 +658,7 @@ const useSettingsStore = create(
 
       // Template Management Actions
       loadTemplates: async (type = null) => {
-        set({ loading: true, error: null });
+        set((s) => ({ loading: !(s.templates && s.templates.length), error: null }));
         try {
           const templates = type
             ? await getTemplatesByType(type)
@@ -608,7 +711,7 @@ const useSettingsStore = create(
 
       // Role Management Actions
       loadRoles: async () => {
-        set({ loading: true, error: null });
+        set((s) => ({ loading: !(s.roles && s.roles.length), error: null }));
         try {
           const db = await import('@/lib/db');
           const roles = await db.dbOperations.getAll('roles');
@@ -660,7 +763,7 @@ const useSettingsStore = create(
 
       // Tax Management Actions
       loadTaxes: async () => {
-        set({ loading: true, error: null });
+        set((s) => ({ loading: !(s.taxes && s.taxes.length), error: null }));
         try {
           const taxes = await getActiveTaxes();
           set({ taxes, loading: false });
@@ -794,7 +897,7 @@ const useSettingsStore = create(
       resetToDefaults: () =>
         set({
           generalSettings: {
-            themeMode: 'system',
+            themeMode: 'light',
             selectedTheme: 'theme2',
             language: 'English',
             financialYear: 'Apr-Mar',

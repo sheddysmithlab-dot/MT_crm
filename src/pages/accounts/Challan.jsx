@@ -3,12 +3,13 @@ import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
 import Modal from '@/components/ui/Modal';
 import { toast } from 'sonner';
-import { PlusCircle, Trash2, Plus, Eye, Download, Edit } from 'lucide-react';
+import { PlusCircle, Trash2, Plus, Eye, Download, Edit, Printer } from 'lucide-react';
+import SendForApprovalButton from '@/components/approvals/SendForApprovalButton';
 import { dbOperations } from '@/lib/db';
 import { broadcastDataChange } from '@/utils/dataSync';
 import { saveRateListMemory } from '@/utils/rateListMemory';
 import { jsPDF } from 'jspdf';
-import html2canvas from 'html2canvas';
+import { html2canvasExport } from '@/utils/printHelpers';
 import { openPrintPreview, PRINT_PRESETS } from '@/utils/printHelpers';
 import useCompanyStore from '@/store/companyStore';
 import ComboBox from '@/components/ui/ComboBox';
@@ -804,7 +805,7 @@ const Challan = () => {
           }
           
           // Save ledger to backend
-          if (window.electron?.fs?.writeFile) {
+          if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
             const updatedLedger = await dbOperations.getAll('supplier_ledger_entries');
             await window.electron.fs.writeFile(
               'C:/malwa-crm/Data_base/supplier/Ledger.json',
@@ -935,7 +936,7 @@ const Challan = () => {
       return;
     }
     
-    html2canvas(input, { scale: 2 }).then((canvas) => {
+    html2canvasExport(input, { scale: 2 }).then((canvas) => {
       const imgData = canvas.toDataURL('image/png');
       const pdf = new jsPDF('p', 'mm', 'a4');
       const pdfWidth = pdf.internal.pageSize.getWidth();
@@ -1031,7 +1032,7 @@ const Challan = () => {
             </div>
 
             {/* Challans Table */}
-            {loading ? (
+            {loading && !challans.length ? (
               <div className="text-center py-4">
                 <p className="text-gray-500 dark:text-gray-400">Loading...</p>
               </div>
@@ -1173,6 +1174,17 @@ const Challan = () => {
                 <Download className="h-4 w-4 mr-1" />
                 Save PDF
               </Button>
+              <SendForApprovalButton
+                size="sm"
+                buildPayload={() => ({
+                  request_type: 'purchase',
+                  party_name: viewingChallan?.supplier_name || viewingChallan?.supplierName,
+                  amount: viewingChallan?.grand_total || viewingChallan?.total,
+                  reference_type: 'purchase_challans',
+                  reference_id: viewingChallan?.id || null,
+                  message: `Purchase challan approval.\nChallan: ${viewingChallan?.challan_no || '—'}\nSupplier: ${viewingChallan?.supplier_name || '—'}`,
+                })}
+              />
             </div>
 
             {/* Challan Print View */}

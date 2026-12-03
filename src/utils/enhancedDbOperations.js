@@ -8,6 +8,7 @@
 
 import { dbOperations } from '@/lib/db.js';
 import windowsInstallationManager from './windowsInstallationManager.js';
+import { LEGACY_C_DRIVE_SYNC_ENABLED } from '@/utils/disableLegacyCDriveSync';
 
 class EnhancedDbOperations {
   constructor() {
@@ -20,13 +21,11 @@ class EnhancedDbOperations {
 
   async initializeOperations() {
     try {
-      console.log('🔄 [ENHANCED-DB] Initializing enhanced database operations...');
-      
-      // Ensure Windows installation is ready
-      await this.installationManager.ensureInstallationComplete();
-      
+      // Desktop only — web never needs C:/malwa-crm install check
+      if (LEGACY_C_DRIVE_SYNC_ENABLED && typeof window !== 'undefined' && window.electron) {
+        await this.installationManager.ensureInstallationComplete();
+      }
       this.isInitialized = true;
-      console.log('✅ [ENHANCED-DB] Enhanced database operations initialized');
     } catch (error) {
       console.error('❌ [ENHANCED-DB] Initialization failed:', error);
       this.isInitialized = false;
@@ -100,8 +99,6 @@ class EnhancedDbOperations {
     const startTime = Date.now();
 
     try {
-      console.log(`🔄 [ENHANCED-DB-${operation}] Store: ${store} - Op: ${operationId}`);
-
       // Input validation
       const validationResult = this.validateInput(operation, store, data);
       if (!validationResult.success) {
@@ -118,7 +115,6 @@ class EnhancedDbOperations {
       const finalResult = this.processResult(operation, dbResult);
 
       const duration = Date.now() - startTime;
-      console.log(`✅ [ENHANCED-DB-${operation}] Store: ${store} completed in ${duration}ms`);
 
       return this.createEnhancedResponse(true, operation, store, finalResult, null, duration);
 

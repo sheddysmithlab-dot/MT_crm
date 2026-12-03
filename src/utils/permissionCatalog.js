@@ -50,6 +50,13 @@ export const PERMISSION_CATALOG = {
   OM_CREATE: { code: 'OM_CREATE', label: 'Create Operations', module: 'O&M' },
   OM_EDIT: { code: 'OM_EDIT', label: 'Edit Operations', module: 'O&M' },
   OM_DELETE: { code: 'OM_DELETE', label: 'Delete Operations', module: 'O&M' },
+  OM_OVERALL: { code: 'OM_OVERALL', label: 'O&M Overall', module: 'O&M' },
+  OM_WAITINGAPPROVAL: { code: 'OM_WAITINGAPPROVAL', label: 'O&M Waiting for Customer Approval', module: 'O&M' },
+  OM_HOLDFORMATERIAL: { code: 'OM_HOLDFORMATERIAL', label: 'O&M Hold for Material', module: 'O&M' },
+  OM_WORKINPROGRESS: { code: 'OM_WORKINPROGRESS', label: 'O&M Work in Progress', module: 'O&M' },
+  OM_COMPLETED: { code: 'OM_COMPLETED', label: 'O&M Completed', module: 'O&M' },
+  OM_PARKINGSTATUS: { code: 'OM_PARKINGSTATUS', label: 'O&M Parking Status', module: 'O&M' },
+  OM_INCENTIVEREPORT: { code: 'OM_INCENTIVEREPORT', label: 'O&M Incentive Report (Due / Clear / Reserve)', module: 'O&M' },
   
   // Customer Module Permissions
   CUSTOMER_VIEW: { code: 'CUSTOMER_VIEW', label: 'View Customers', module: 'Customer' },
@@ -143,6 +150,12 @@ export const PERMISSION_CATALOG = {
   DAILY_TASKS_CREATE: { code: 'DAILY_TASKS_CREATE', label: 'Create Daily Tasks', module: 'Daily Tasks' },
   DAILY_TASKS_EDIT: { code: 'DAILY_TASKS_EDIT', label: 'Edit Daily Tasks', module: 'Daily Tasks' },
   DAILY_TASKS_DELETE: { code: 'DAILY_TASKS_DELETE', label: 'Delete Daily Tasks', module: 'Daily Tasks' },
+
+  APPROVALS_VIEW: { code: 'APPROVALS_VIEW', label: 'View Approvals Mailbox', module: 'Approvals' },
+  APPROVALS_INBOX: { code: 'APPROVALS_INBOX', label: 'Admin Inbox Approve / Reject', module: 'Approvals' },
+  APPROVALS_REQUEST: { code: 'APPROVALS_REQUEST', label: 'Submit Approval Request', module: 'Approvals' },
+  APPROVALS_SENT: { code: 'APPROVALS_SENT', label: 'View Sent Requests', module: 'Approvals' },
+  APPROVALS_HISTORY: { code: 'APPROVALS_HISTORY', label: 'View Approvals History', module: 'Approvals' },
   
   // Settings Module Permissions
   SETTINGS_VIEW: { code: 'SETTINGS_VIEW', label: 'View Settings', module: 'Settings' },
@@ -156,6 +169,13 @@ export const PERMISSION_CATALOG = {
   // Audit & Logs
   AUDIT_VIEW: { code: 'AUDIT_VIEW', label: 'View Audit Logs', module: 'Settings' },
   AUDIT_EXPORT: { code: 'AUDIT_EXPORT', label: 'Export Audit Logs', module: 'Settings' },
+
+  // Data Lock (account period freeze)
+  DATA_LOCK_LOCKUNLOCK: {
+    code: 'DATA_LOCK_LOCKUNLOCK',
+    label: 'Lock / Unlock Account Months',
+    module: 'Data Lock',
+  },
 };
 
 // Page Catalog - Maps routes to required permissions
@@ -171,6 +191,7 @@ export const PAGE_CATALOG = [
   { path: '/accounts', label: 'Accounts', module: 'Accounts', requiredPermission: 'ACCOUNTS_VIEW' },
   { path: '/summary', label: 'Summary', module: 'Summary', requiredPermission: 'SUMMARY_VIEW' },
   { path: '/daily-tasks', label: 'Daily Tasks', module: 'Daily Tasks', requiredPermission: 'DAILY_TASKS_VIEW' },
+  { path: '/approvals', label: 'Approvals', module: 'Approvals', requiredPermission: 'APPROVALS_VIEW' },
   { path: '/settings', label: 'Settings', module: 'Settings', requiredPermission: 'SETTINGS_VIEW' },
 ];
 
@@ -210,6 +231,7 @@ export const ROLE_PRESETS = {
       'SUMMARY_VIEW', 'SUMMARY_INCENTIVE',
       'DAILY_TASKS_VIEW', 'DAILY_TASKS_CREATE', 'DAILY_TASKS_EDIT',
       'SETTINGS_VIEW', 'SETTINGS_GENERAL',
+      // Managers do not get Data Lock by default — grant via Manage Permissions
     ],
   },
   'Accountant': {
@@ -229,6 +251,7 @@ export const ROLE_PRESETS = {
       'INVOICE_VIEW', 'INVOICE_EXPORT',
       'SUMMARY_VIEW', 'SUMMARY_EXPORT',
       'SETTINGS_VIEW',
+      'DATA_LOCK_LOCKUNLOCK',
     ],
   },
   'Employee': {

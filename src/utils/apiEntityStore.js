@@ -1,122 +1,58 @@
 /**
- * Shared helpers: API-first entity load/save with offline queue (Option B).
+ * Shared helpers — thin wrappers around dbOperations (single data gateway).
+ * Prefer calling dbOperations directly from stores/helpers (old-project flow).
+ *
+ * Flow (web API mode):
+ *   UI → store/helper → dbOperations → Dexie (fast) + FastAPI/MySQL (source of truth)
  */
-import { isApiModeEnabled } from '@/api/client';
-import {
-  listEntities,
-  createEntity,
-  updateEntity,
-  deleteEntity,
-} from '@/api/resources';
-import { enqueueMutation, canWriteOffline } from '@/utils/webSyncQueue';
-import { isOnline } from '@/utils/networkStatus';
+import { dbOperations } from '@/lib/db';
 
-function newId() {
-  if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
-  return `${Date.now()}_${Math.random().toString(16).slice(2)}`;
-}
-
-export async function apiListOrLocal(resource, localLoader, params = {}) {
-  if (isApiModeEnabled() && isOnline()) {
+export async function apiListOrLocal(resource, localLoader) {
+  // Always go through dbOperations so local-first + background refresh stays consistent.
+  // localLoader kept for call-site compatibility.
+  if (typeof localLoader === 'function') {
     try {
-      return await listEntities(resource, { limit: 500, ...params });
+      return await dbOperations.getAll(resource);
     } catch (err) {
-      console.warn(`[apiEntity] list ${resource} failed, local fallback`, err);
+      console.warn(`[apiEntity] getAll ${resource} failed, localLoader fallback`, err);
+      return localLoader();
     }
   }
-  return localLoader();
+  return dbOperations.getAll(resource);
 }
 
 export async function apiSaveEntity(resource, record, { isUpdate = false, localSave } = {}) {
-  const id = record.id || newId();
-  const payload = {
-    ...record,
-    id,
-    updated_at: new Date().toISOString(),
-    created_at: record.created_at || new Date().toISOString(),
-  };
-
-  if (!isApiModeEnabled()) {
-    return localSave(payload, isUpdate);
+  const id = record?.id;
+  let saved;
+  if (isUpdate && id) {
+    saved = await dbOperations.update(resource, id, record);
+  } else {
+    saved = await dbOperations.insert(resource, record);
   }
-
-  if (!isOnline()) {
-    if (!canWriteOffline(resource)) {
-      const err = new Error(`'${resource}' requires internet connection`);
-      err.code = 'ONLINE_ONLY';
-      throw err;
-    }
-    await localSave(payload, isUpdate);
-    await enqueueMutation({
-      table: resource,
-      recordId: id,
-      operation: 'upsert',
-      data: payload,
-    });
-    return { ...payload, _offline: true };
-  }
-
-  try {
-    const saved = isUpdate
-      ? await updateEntity(resource, id, payload)
-      : await createEntity(resource, payload);
+  // Optional extra local mirror (usually unnecessary — dbOperations already mirrors)
+  if (typeof localSave === 'function') {
     try {
       await localSave(saved, true);
     } catch {
-      /* mirror optional */
+      /* ignore */
     }
-    return saved;
-  } catch (err) {
-    if (!canWriteOffline(resource)) throw err;
-    await localSave(payload, isUpdate);
-    await enqueueMutation({
-      table: resource,
-      recordId: id,
-      operation: 'upsert',
-      data: payload,
-    });
-    return { ...payload, _offline: true };
   }
+  return saved;
 }
 
 export async function apiDeleteEntity(resource, id, localDelete) {
-  if (!isApiModeEnabled()) {
-    return localDelete(id);
-  }
-
-  if (!isOnline()) {
-    if (!canWriteOffline(resource)) {
-      const err = new Error(`'${resource}' requires internet connection`);
-      err.code = 'ONLINE_ONLY';
-      throw err;
-    }
-    await localDelete(id);
-    await enqueueMutation({
-      table: resource,
-      recordId: id,
-      operation: 'delete',
-      data: null,
-    });
-    return { success: true, _offline: true };
-  }
-
-  try {
-    await deleteEntity(resource, id);
+  await dbOperations.delete(resource, id);
+  if (typeof localDelete === 'function') {
     try {
-      await localDelete(id);
+      // Already deleted via dbOperations — skip second delete if same path
+      // Only call if caller provided a non-dbOperations cleanup.
+      const name = localDelete.name || '';
+      if (name && !String(localDelete).includes("dbOperations.delete")) {
+        await localDelete(id);
+      }
     } catch {
       /* ignore */
     }
-    return { success: true };
-  } catch (err) {
-    if (!canWriteOffline(resource)) throw err;
-    await localDelete(id);
-    await enqueueMutation({
-      table: resource,
-      recordId: id,
-      operation: 'delete',
-      data: null,
-    });
-    return { success: true, _offline: true };
   }
+  return { success: true };
 }

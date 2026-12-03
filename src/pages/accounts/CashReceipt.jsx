@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import useBackgroundRefresh from '@/hooks/useBackgroundRefresh';
 import { useNavigate } from 'react-router-dom';
 import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
@@ -320,26 +321,8 @@ const CashReceipt = () => {
     loadReceipts();
   }, []);
 
-  // Auto-refresh when page becomes visible or focused
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (!document.hidden) {
-        loadReceipts();
-      }
-    };
-
-    const handleFocus = () => {
-      loadReceipts();
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', handleFocus);
-
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', handleFocus);
-    };
-  }, []);
+  // Silent, throttled background refresh when the tab regains focus
+  useBackgroundRefresh(() => loadReceipts());
 
   const loadReceipts = async () => {
     setLoading(true);
@@ -514,7 +497,7 @@ const CashReceipt = () => {
       }
 
       // Save to backend file system
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         try {
           const allReceipts = await dbOperations.getAll('cash_receipts');
           await window.electron.fs.writeFile(
@@ -582,7 +565,7 @@ const CashReceipt = () => {
       }
       
       // Save to backend file system
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         try {
           const allReceipts = await dbOperations.getAll('cash_receipts');
           await window.electron.fs.writeFile(
@@ -714,7 +697,7 @@ const CashReceipt = () => {
         )}
 
         {/* Receipts Table */}
-        {loading ? (
+        {loading && !receipts.length ? (
           <div className="text-center py-4">
             <p className="text-gray-500 dark:text-gray-400">Loading...</p>
           </div>

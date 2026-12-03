@@ -378,7 +378,7 @@ class PageDataManager {
     try {
       console.log(`👤 Creating workspace for user: ${userData.username} (${userData.role})`);
       
-      if (!window.electron?.fs) {
+      if (!window.__MALWA_LEGACY_CDRIVE_SYNC__ || !window.electron?.fs) {
         console.warn('⚠️ File system not available for workspace creation');
         return false;
       }

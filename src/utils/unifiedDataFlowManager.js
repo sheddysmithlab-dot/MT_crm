@@ -8,6 +8,7 @@
 
 import enhancedDbOperations from './enhancedDbOperations.js';
 import windowsInstallationManager from './windowsInstallationManager.js';
+import { LEGACY_C_DRIVE_SYNC_ENABLED } from '@/utils/disableLegacyCDriveSync';
 
 class UnifiedDataFlowManager {
   constructor() {
@@ -25,8 +26,9 @@ class UnifiedDataFlowManager {
     try {
       console.log('🔄 [UNIFIED-BACKEND] Initializing unified data flow manager...');
       
-      // Ensure Windows installation is complete
-      await this.installationManager.ensureInstallationComplete();
+      if (LEGACY_C_DRIVE_SYNC_ENABLED) {
+        await this.installationManager.ensureInstallationComplete();
+      }
       
       // Test database connectivity
       await this.validateSystemHealth();

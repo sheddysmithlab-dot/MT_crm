@@ -101,6 +101,9 @@ import Sellchallan from "./accounts/Sellchallan";
 import GSTLedger from "./accounts/Gstledger";
 import CashReceipt from "./accounts/CashReceipt";
 import OtherExpenses from "./accounts/OtherExpenses";
+import { createWhatsAppDataTab } from "./whatsapp/WhatsAppDataTab";
+
+const AccountsWhatsAppDataTab = createWhatsAppDataTab("Accounts", "Accounts");
 
 const tabs = [
   {
@@ -146,10 +149,11 @@ const tabs = [
   label:"GSTLedger",
   component:GSTLedger,
 },
-
-
-
-  // baaki tabs yaha add kar sakta hai Invoice, Challan, GSTLedger...
+{
+  id: "whatsapp-data",
+  label: "Source Data",
+  component: AccountsWhatsAppDataTab,
+},
 ];
 
 const Accounts = () => {

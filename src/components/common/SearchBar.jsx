@@ -1,9 +1,22 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { Search, X } from 'lucide-react';
 import Button from '@/components/ui/Button';
+import useDebouncedValue from '@/hooks/useDebouncedValue';
 
-const SearchBar = ({ onSearch, onReset, searchFields = [] }) => {
+/**
+ * Shared search bar.
+ * - Button search (default) preserves existing UX.
+ * - Pass live={true} to debounce onChange → onSearch (250ms).
+ */
+const SearchBar = ({ onSearch, onReset, searchFields = [], live = false, delayMs = 250 }) => {
   const [searchTerm, setSearchTerm] = useState('');
+  const debounced = useDebouncedValue(searchTerm, delayMs);
+
+  useEffect(() => {
+    if (!live) return;
+    onSearch?.(debounced);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [debounced, live]);
 
   const handleSearch = () => {
     onSearch(searchTerm);

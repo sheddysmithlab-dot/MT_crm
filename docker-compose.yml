@@ -6,17 +6,27 @@
 #
 # Project name: mt-crm
 #
-# Environment (NO DATABASE_URL — built-in MySQL):
-#   JWT_SECRET=long-random-secret
-#   CORS_ORIGINS=https://crm.malwatrolley.com,http://200.97.171.119:8015
-#   SEED_ADMIN_EMAIL=admin@malwatrolley.com
-#   SEED_ADMIN_PASSWORD=Malwa#8224
-#   MTCRM_API_PORT=8015
-#   FORCE_DOCKER_MYSQL=1
+# Env file: .env.docker (Hostinger MySQL) OR leave defaults for built-in MySQL
+#   FORCE_DOCKER_MYSQL=0 + DATABASE_URL=...@srv1668.hstgr.io...
+#   FORCE_DOCKER_MYSQL=1 → uses mt_crm_mysql container
 
 name: mt-crm
 
 services:
+  mt_crm_redis:
+    image: redis:7-alpine
+    container_name: mt_crm_redis
+    restart: unless-stopped
+    command: ["redis-server", "--save", "60", "1000", "--loglevel", "warning"]
+    networks:
+      - mt_crm_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
   mt_crm_mysql:
     image: mysql:8.0
     container_name: mt_crm_mysql
@@ -48,24 +58,53 @@ services:
     depends_on:
       mt_crm_mysql:
         condition: service_healthy
+      mt_crm_redis:
+        condition: service_healthy
     ports:
       - "${MTCRM_API_PORT:-8015}:8000"
+    volumes:
+      - ./backend/docker-entrypoint.sh:/app/docker-entrypoint.sh:ro
+      - ./backend/app:/app/app:ro
+      - ./backend/scripts:/app/scripts:ro
+      - ./backend/sql:/app/sql:ro
+      - ./backend/mcp_server:/app/mcp_server:ro
+      - ./backend/uploads:/app/uploads
     environment:
       APP_NAME: Malwa CRM API
       APP_ENV: production
       DEBUG: "false"
       API_PREFIX: /api
-      BUILD_ID: fresh-20260722-cols
-      FORCE_DOCKER_MYSQL: "1"
+      BUILD_ID: fresh-20260805-ledger-fix
+      FORCE_DOCKER_MYSQL: "${FORCE_DOCKER_MYSQL:-0}"
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:-mtcrm_pass_change_me}
-      DATABASE_URL: mysql+pymysql://mtcrm:${MYSQL_PASSWORD:-mtcrm_pass_change_me}@mt_crm_mysql:3306/malwa_crm?charset=utf8mb4
+      DATABASE_URL: ${DATABASE_URL:-mysql+pymysql://mtcrm:${MYSQL_PASSWORD:-mtcrm_pass_change_me}@mt_crm_mysql:3306/malwa_crm?charset=utf8mb4}
+      REDIS_URL: ${REDIS_URL:-redis://mt_crm_redis:6379/0}
+      REDIS_ENABLED: "${REDIS_ENABLED:-true}"
       JWT_SECRET: ${JWT_SECRET:-change-me-set-in-hostinger-env}
       JWT_ALGORITHM: HS256
       JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-10080}
-      CORS_ORIGINS: ${CORS_ORIGINS:-https://crm.malwatrolley.com,http://200.97.171.119:8015}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://crm.malwatrolley.com,https://www.malwatrolley.com,https://malwatrolley.com,http://200.97.171.119:8015}
       SEED_ADMIN_EMAIL: ${SEED_ADMIN_EMAIL:-admin@malwatrolley.com}
-      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-Malwa#8224}
+      SEED_ADMIN_PASSWORD: "${SEED_ADMIN_PASSWORD:-Malwa#822}"
       SEED_ADMIN_NAME: ${SEED_ADMIN_NAME:-Malwa Admin}
+      PERF_SLOW_MS: "${PERF_SLOW_MS:-800}"
+      FILE_VAULT_TTL_DAYS: "${FILE_VAULT_TTL_DAYS:-28}"
+      WA_INBOX_RETENTION_DAYS: "${WA_INBOX_RETENTION_DAYS:-7}"
+      # Gemini web Connectors (no Bearer header) — keep 1 on VPS; tighten later with OAuth if needed
+      MCP_ALLOW_UNAUTHENTICATED: "${MCP_ALLOW_UNAUTHENTICATED:-1}"
+      MCP_ALLOW_WRITES: "${MCP_ALLOW_WRITES:-1}"
+      MCP_STREAM_PATH: "/"
+      CRM_API_BASE: "http://127.0.0.1:8000"
+      ETIMEOFFICE_ENABLED: "${ETIMEOFFICE_ENABLED:-true}"
+      ETIMEOFFICE_BASE_URL: "${ETIMEOFFICE_BASE_URL:-https://api.etimeoffice.com/api}"
+      ETIMEOFFICE_CORP_ID: "${ETIMEOFFICE_CORP_ID:-malwatrolley}"
+      ETIMEOFFICE_USERNAME: "${ETIMEOFFICE_USERNAME:-malwatrolley}"
+      ETIMEOFFICE_PASSWORD: "${ETIMEOFFICE_PASSWORD:-Malwa@822}"
+      ETIMEOFFICE_AUTO_SYNC: "${ETIMEOFFICE_AUTO_SYNC:-false}"
+      ETIMEOFFICE_SYNC_INTERVAL_MIN: "${ETIMEOFFICE_SYNC_INTERVAL_MIN:-30}"
+      ETIMEOFFICE_LOOKBACK_DAYS: "${ETIMEOFFICE_LOOKBACK_DAYS:-7}"
+      ETIMEOFFICE_LATE_AFTER: "${ETIMEOFFICE_LATE_AFTER:-10:00}"
+      ETIMEOFFICE_STANDARD_HOURS: "${ETIMEOFFICE_STANDARD_HOURS:-9}"
     networks:
       - mt_crm_net
     healthcheck:

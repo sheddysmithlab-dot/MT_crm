@@ -14,6 +14,19 @@ from app.services import resource_service as svc
 
 router = APIRouter()
 
+# Dexie / legacy store names → canonical RESOURCE_MODELS keys
+_TABLE_ALIASES: dict[str, str] = {
+    "sellchallan": "sell_challans",
+    "sell_challan": "sell_challans",
+    "gstledger": "gst_ledger",
+    "voucher": "vouchers",
+}
+
+
+def _resolve_table(table: str) -> str:
+    t = (table or "").strip()
+    return _TABLE_ALIASES.get(t, t)
+
 
 def _parse_dt(value: Any) -> datetime | None:
     if value is None:
@@ -30,12 +43,13 @@ def _parse_dt(value: Any) -> datetime | None:
 def sync_push(
     body: SyncPushRequest,
     db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ):
     results: list[SyncPushResultItem] = []
+    svc.set_write_actor(getattr(user, "id", None))
 
     for item in body.items:
-        table = (item.table or "").strip()
+        table = _resolve_table(item.table or "")
         if table in ONLINE_ONLY_TABLES:
             results.append(
                 SyncPushResultItem(
@@ -60,6 +74,8 @@ def sync_push(
 
         try:
             if item.operation == "delete":
+                from app.core.cache import invalidate_on_resource_write
+
                 model = RESOURCE_MODELS[table]
                 row = db.get(model, item.record_id)
                 if row and getattr(row, "deleted_at", None) is None:
@@ -72,6 +88,8 @@ def sync_push(
                     if hasattr(row, "synced_from"):
                         row.synced_from = "client"
                     db.commit()
+                    invalidate_on_resource_write(table)
+                    svc._notify(table, "deleted", item.record_id, row)
                 results.append(SyncPushResultItem(queue_id=item.queue_id, success=True))
                 continue
 
@@ -108,6 +126,7 @@ def sync_pull(
     db: Session = Depends(get_db),
     _: User = Depends(get_current_user),
 ):
+    table = _resolve_table(table)
     if table not in RESOURCE_MODELS:
         raise HTTPException(status_code=400, detail=f"Table '{table}' not syncable yet")
 
@@ -136,3 +155,42 @@ def sync_pull(
         deleted_ids=deleted_ids,
         pulled_at=datetime.utcnow(),
     )
+
+
+@router.post("/hydrate")
+def sync_hydrate(
+    body: dict[str, Any],
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    """
+    Batch pull multiple resources in one HTTP round-trip (cuts PHP bridge hops).
+    Body: { "resources": ["customers","jobs",...], "limit": 500, "fields": "summary" }
+    Optional per-resource cursor: { "cursors": { "customers": 0 } }  (skip offsets)
+    """
+    resources = body.get("resources") or []
+    if not isinstance(resources, list) or not resources:
+        raise HTTPException(status_code=400, detail="resources list required")
+    limit = min(int(body.get("limit") or 500), 500)
+    fields = body.get("fields")
+    cursors = body.get("cursors") if isinstance(body.get("cursors"), dict) else {}
+
+    out: dict[str, Any] = {}
+    next_cursors: dict[str, int] = {}
+    for name in resources:
+        resource = str(name).strip()
+        if resource not in RESOURCE_MODELS:
+            out[resource] = {"error": "unknown resource", "records": []}
+            continue
+        skip = int(cursors.get(resource) or 0)
+        rows = svc.list_rows(db, resource, skip=skip, limit=limit, fields=fields)
+        out[resource] = {"records": rows, "count": len(rows), "skip": skip}
+        if len(rows) >= limit:
+            next_cursors[resource] = skip + limit
+
+    return {
+        "success": True,
+        "tables": out,
+        "next_cursors": next_cursors,
+        "pulled_at": datetime.utcnow().isoformat() + "Z",
+    }

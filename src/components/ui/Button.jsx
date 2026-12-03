@@ -1,6 +1,6 @@
 import { motion } from 'framer-motion';
 
-const Button = ({ children, onClick, className = '', variant = 'primary', size = 'md', type = 'button', disabled = false }) => {
+const Button = ({ children, onClick, className = '', variant = 'primary', size = 'md', type = 'button', disabled = false, title }) => {
   const sizes = {
     sm: 'px-3 py-2 text-xs',
     md: 'px-5 py-2.5 text-sm',
@@ -36,6 +36,7 @@ const Button = ({ children, onClick, className = '', variant = 'primary', size =
       type={type}
       onClick={onClick}
       disabled={disabled}
+      title={title}
       className={finalClassName}
     >
       {children}

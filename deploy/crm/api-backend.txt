@@ -1,0 +1,3 @@
+# Docker FastAPI on VPS (public). One URL per line; first reachable wins.
+# Hostinger PHP cannot use 127.0.0.1 — that is the web host, not the VPS.
+http://200.97.171.119:8015

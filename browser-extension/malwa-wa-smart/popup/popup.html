@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Malwa WA Smart</title>
+  <link rel="stylesheet" href="common.css" />
+  <style>
+    body { width: 320px; }
+    .token { width: 100%; font-family: ui-monospace, monospace; font-size: 12px; padding: 8px; border-radius: 8px; border: 1px solid #e5e7eb; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; height: 34px; padding: 0 12px; border: 0; border-radius: 8px; background: #c8102e; color: #fff; font-weight: 700; cursor: pointer; }
+    .btn.ghost { background: #fff; color: #1f2937; border: 1px solid #e5e7eb; }
+    .row { display: flex; gap: 8px; align-items: center; justify-content: space-between; margin-top: 8px; }
+    #msg { min-height: 18px; font-size: 12px; color: #16a34a; }
+    #msg.err { color: #c8102e; }
+  </style>
+</head>
+<body>
+  <div class="brand-bar">
+    <img src="../icons/icon48.png" alt="" />
+    <div>
+      <div class="title">Malwa WA Smart</div>
+      <div class="sub">v2.0 · auto community → CRM</div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="row">
+      <span id="connText">Checking…</span>
+      <label class="switch"><input type="checkbox" id="runToggle" /><span class="slider"></span></label>
+    </div>
+    <div class="muted">Last sync: <b id="lastSync">—</b></div>
+    <div class="muted" id="health">—</div>
+  </div>
+  <div class="card">
+    <h3>Connect code</h3>
+    <input class="token" id="token" placeholder="mlc_…" autocomplete="off" />
+    <div class="row">
+      <button class="btn" id="saveBtn" type="button">Save &amp; connect</button>
+      <button class="btn ghost" id="waBtn" type="button">Open WhatsApp</button>
+    </div>
+    <div id="msg"></div>
+  </div>
+  <div class="card">
+    <h3>Today</h3>
+    <div class="muted">Read <b id="s-read">0</b> · Sent <b id="s-sent">0</b> · Dup <b id="s-dup">0</b></div>
+  </div>
+  <script src="../lib/settings.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

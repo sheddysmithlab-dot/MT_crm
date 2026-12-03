@@ -10,7 +10,8 @@ const useAppStateStore = create(
   persist(
     (set) => ({
       // === THEME STATE ===
-      theme: 'system',
+      // Default: classic Default Theme (blue sidebar + light)
+      theme: 'light',
       
       // === UI STATE ===
       isSidebarOpen: true, // Default to open on desktop
@@ -33,16 +34,14 @@ const useAppStateStore = create(
   )
 );
 
-// Legacy exports for backward compatibility
+// Legacy exports — support zustand selector OR full { theme, setTheme } object
 export const useThemeStore = (selector) => {
-  if (selector) {
+  if (typeof selector === 'function') {
     return useAppStateStore(selector);
   }
-  const store = useAppStateStore();
-  return {
-    theme: store.theme,
-    setTheme: store.setTheme
-  };
+  const theme = useAppStateStore((s) => s.theme);
+  const setTheme = useAppStateStore((s) => s.setTheme);
+  return { theme, setTheme };
 };
 
 export const useUiStore = () => {

@@ -53,7 +53,7 @@ const EstimateNewBodyTable = ({ jobId }) => {
                     <div className="flex justify-between items-center"><label className="text-gray-600 dark:text-dark-text-secondary">GST:</label><select value={gstRate} onChange={e => updateEstimateTotals(jobId, { discountAmount, gstRate: parseFloat(e.target.value) })} className="form-select text-sm rounded-lg bg-transparent dark:border-gray-600 w-24 focus:ring-2 focus:ring-brand-red"><option value={0}>No GST</option><option value={12}>12%</option><option value={18}>18%</option><option value={28}>28%</option></select></div>
                     <div className="flex justify-between"><span className="text-gray-600 dark:text-dark-text-secondary">Total Tax:</span><span>{totals.totalTax.toLocaleString('en-IN')}</span></div>
                     <div className="flex justify-between"><span className="text-gray-600 dark:text-dark-text-secondary">Round Off:</span><span>{totals.roundOff.toFixed(2)}</span></div>
-                    <div className="flex justify-between font-bold text-lg border-t pt-2 dark:border-gray-600"><span >Balance Due:</span><span>₹{totals.balanceDue.toLocaleString('en-IN')}</span></div>
+                    <div className="flex justify-between font-bold text-lg border-t pt-2 dark:border-gray-600"><span >Final Amount:</span><span>₹{totals.balanceDue.toLocaleString('en-IN')}</span></div>
                      <div className="text-right text-gray-500 italic pt-2">{amountInWords(totals.balanceDue)} Rupees Only</div>
                 </div>
             </div>

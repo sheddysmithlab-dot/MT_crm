@@ -23,7 +23,7 @@ const mergeWithSeed = (data) => ({ ...clone(TYRE_WORK_RATES_SEED), ...(data || {
 export async function loadTyreWorkRates() {
   // 1) Backend JSON file (authoritative, portable across machines)
   try {
-    if (window.electron?.fs?.readFile) {
+    if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.readFile)) {
       const res = await window.electron.fs.readFile(FILE_PATH);
       if (res?.success && res.data) {
         const parsed = JSON.parse(res.data);
@@ -71,7 +71,7 @@ export async function saveTyreWorkRates(data) {
 
   // Mirror to backend JSON file (best-effort, matches other rate-list settings)
   try {
-    if (window.electron?.fs?.writeFile) {
+    if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
       await window.electron.fs.writeFile(FILE_PATH, JSON.stringify(data, null, 2));
     }
   } catch (err) {

@@ -330,7 +330,7 @@ const OtherExpenses = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-200 dark:divide-gray-700">
-              {loading ? (
+              {loading && !expenses.length ? (
                 <tr>
                   <td colSpan="6" className="px-2 py-2 text-center text-gray-500">Loading expenses...</td>
                 </tr>

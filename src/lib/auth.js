@@ -178,9 +178,26 @@ export const authService = {
       });
 
       // Check if user is active
-      if (profile?.status !== 'Active') {
+      const profileStatus = String(profile?.status || '').toLowerCase();
+      if (profileStatus && profileStatus !== 'active') {
         console.error('User account is not active:', profile?.status);
         throw new Error('Your account is not active. Please contact administrator.');
+      }
+
+      // Block login when linked branch is paused
+      if (profile?.branch_id) {
+        try {
+          const branch = await dbOperations.getById('branches', profile.branch_id);
+          const bStatus = String(branch?.status || 'active').toLowerCase();
+          if (branch && (bStatus === 'paused' || bStatus === 'inactive')) {
+            throw new Error(
+              `Branch "${branch.name || 'this branch'}" is paused. Contact Master Admin.`
+            );
+          }
+        } catch (branchErr) {
+          if (String(branchErr?.message || '').includes('paused')) throw branchErr;
+          console.warn('Branch status check skipped:', branchErr);
+        }
       }
       
       // CRITICAL FIX: Ensure role exists, default to 'Employee' if missing

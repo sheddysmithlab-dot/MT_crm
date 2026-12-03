@@ -1,0 +1,1 @@
+import{j as e}from"./react-vendor-BdvQSOEi.js";const a=({title:s,children:t})=>e.jsxs("div",{className:"flex flex-col sm:flex-row items-start sm:items-center justify-between mb-6",children:[e.jsx("h1",{className:"text-2xl font-bold text-brand-dark dark:text-dark-text mb-2 sm:mb-0",children:s}),e.jsx("div",{className:"flex items-center space-x-2",children:t})]});export{a as P};

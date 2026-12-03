@@ -24,6 +24,7 @@ import { dbOperations } from '@/lib/db';
 const Summary = () => {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(true);
+  const [loadedOnce, setLoadedOnce] = useState(false);
   
   // Date Range Filter
   const [dateRange, setDateRange] = useState({
@@ -73,6 +74,7 @@ const Summary = () => {
       toast.error('Failed to load summary data');
     } finally {
       setLoading(false);
+      setLoadedOnce(true);
     }
   };
 
@@ -320,7 +322,7 @@ const Summary = () => {
     }).format(amount);
   };
 
-  if (loading) {
+  if (loading && !loadedOnce) {
     return (
       <div className="flex items-center justify-center h-screen">
         <div className="text-lg text-gray-600 dark:text-gray-400">Loading Summary...</div>

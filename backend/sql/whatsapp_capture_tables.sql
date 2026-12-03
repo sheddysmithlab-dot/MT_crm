@@ -1,0 +1,56 @@
+-- WhatsApp Web lead capture (Malwa Smart Lead Capture extension).
+-- The API also creates these tables on first use (create_all, checkfirst),
+-- so running this file manually is optional. Additive only.
+
+CREATE TABLE IF NOT EXISTS wa_capture_tokens (
+  id VARCHAR(36) NOT NULL PRIMARY KEY,
+  user_id VARCHAR(191) NOT NULL,
+  user_name VARCHAR(255) NULL,
+  token_hash VARCHAR(64) NOT NULL,
+  token_hint VARCHAR(16) NULL,
+  created_at DATETIME NOT NULL,
+  last_used_at DATETIME NULL,
+  revoked_at DATETIME NULL,
+  UNIQUE KEY uq_wa_capture_tokens_hash (token_hash),
+  KEY ix_wa_capture_tokens_user_id (user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS wa_captures (
+  id VARCHAR(36) NOT NULL PRIMARY KEY,
+  idempotency_key VARCHAR(191) NOT NULL,
+  content_key VARCHAR(64) NULL,
+  token_id VARCHAR(36) NULL,
+  user_id VARCHAR(191) NULL,
+  sender_name VARCHAR(255) NULL,
+  sender_phone VARCHAR(32) NULL,
+  chat_id VARCHAR(128) NULL,
+  chat_type VARCHAR(32) NULL,
+  message_text TEXT NOT NULL,
+  captured_at DATETIME NOT NULL,
+  source VARCHAR(32) NULL,
+  quality VARCHAR(16) NULL,
+  is_saved_contact TINYINT(1) NOT NULL DEFAULT 0,
+  manual TINYINT(1) NOT NULL DEFAULT 0,
+  classification VARCHAR(16) NULL,
+  score INT NULL,
+  category VARCHAR(128) NULL,
+  category_id VARCHAR(32) NULL,
+  vehicle_brand VARCHAR(64) NULL,
+  vehicle_model VARCHAR(64) NULL,
+  body_size VARCHAR(32) NULL,
+  quantity VARCHAR(16) NULL,
+  status VARCHAR(16) NOT NULL DEFAULT 'pending',
+  existing_customer_id VARCHAR(191) NULL,
+  existing_customer_name VARCHAR(255) NULL,
+  existing_customer_type VARCHAR(32) NULL,
+  lead_id VARCHAR(191) NULL,
+  reviewed_by VARCHAR(191) NULL,
+  reviewed_at DATETIME NULL,
+  extension_version VARCHAR(32) NULL,
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL,
+  UNIQUE KEY uq_wa_captures_idempotency (idempotency_key),
+  KEY ix_wa_captures_sender_phone (sender_phone),
+  KEY ix_wa_captures_status_captured (status, captured_at),
+  KEY ix_wa_captures_content_created (content_key, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

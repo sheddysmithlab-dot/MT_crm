@@ -1,0 +1,324 @@
+# PROJECT: MALWA SMART LEAD CAPTURE
+
+## 1. Project Objective
+
+Integrate a Chrome Extension (Manifest V3) with the existing production CRM:
+
+https://crm.malwatrolley.com
+
+The CRM uses React + Node.js. Existing Meta WhatsApp Cloud API configuration must remain intact and must not be replaced or broken.
+
+Build a secure WhatsApp Web message capture system that identifies relevant business enquiries from my own QR-authenticated WhatsApp Web session and automatically creates leads in the existing CRM.
+
+IMPORTANT: This is an enhancement to the existing CRM, not a new standalone CRM.
+
+## 2. Mandatory First Step: Inspect Existing Project
+
+Before modifying any files:
+
+1. Inspect the complete repository structure.
+2. Identify the frontend framework, backend framework, database, authentication mechanism, routing system and existing Lead module.
+3. Locate the existing lead-creation API, customer model, lead model, database migrations and authorization middleware.
+4. Inspect existing WhatsApp Cloud API routes, webhook handlers and environment configuration.
+5. Identify the existing CRM UI patterns, settings page and sidebar navigation.
+6. Read package.json files and existing coding conventions.
+7. Identify existing duplicate detection and audit logging mechanisms.
+
+Create a file named `IMPLEMENTATION_PLAN.md` containing:
+- Existing architecture.
+- Files that need modification.
+- New files required.
+- Database changes.
+- API contract.
+- Security risks and mitigation.
+- Testing plan.
+
+Do not assume MySQL, PostgreSQL, MongoDB or any other database until the repository confirms it.
+
+Do not overwrite existing modules or replace the authentication system. Reuse the existing architecture and shared services.
+
+## 3. Required Chrome Extension
+
+Create a dedicated extension directory, preferably:
+
+`browser-extension/malwa-smart-lead-capture/`
+
+Use Chrome Manifest V3 and TypeScript or the repository's compatible JavaScript conventions.
+
+Required features:
+
+- Automatic incoming-message capture from the user's authorized WhatsApp Web session.
+- Sender identification using the available visible chat/contact information.
+- Message text extraction from supported rendered chat messages.
+- Timestamp capture when available.
+- Detection of individual chats versus group chats.
+- Detection of Meta AI or other non-customer/system conversations where identifiable.
+- Reliable duplicate message detection.
+- Retry handling for temporary CRM connectivity failures.
+- A bounded pending-sync queue.
+- Connection status and last successful sync time.
+- Pause/resume controls.
+- Capture statistics and error diagnostics.
+- A settings page for CRM connection and capture preferences.
+
+Use `web.whatsapp.com` as the WhatsApp Web target.
+
+Do not capture outgoing messages as new incoming leads. Preserve incoming/outgoing direction whenever it can be reliably determined.
+
+Do not rely on undocumented WhatsApp internal APIs or hidden account databases. Use supported, rendered page information and validate selectors against the current interface. Isolate selectors in a dedicated adapter so they can be updated without changing business logic.
+
+## 4. Smart Business Requirement Detection
+
+Only create a new lead when BOTH conditions are met:
+
+A. The sender is an identifiable individual contact and is not already represented by an existing CRM customer or lead.
+
+B. The incoming message contains a relevant Malwa Trolley business requirement.
+
+Supported categories include:
+
+- New dumper body manufacturing.
+- Trolley and trailer fabrication.
+- Tipper body manufacturing.
+- Platform trolley and semi-low-bed fabrication.
+- Accident repair.
+- Insurance body repair.
+- Cabin repair.
+- Windshield replacement.
+- Chassis and sub-frame repair.
+- Hydraulic system and hydraulic jack work.
+- Leaf spring work.
+- Welding, denting and painting.
+- Vehicle body modification.
+- Quotation, pricing and delivery-time enquiries.
+- Related heavy commercial vehicle body manufacturing and repair services.
+
+Support Hindi, Hinglish and English, including common spelling variations.
+
+Examples that SHOULD qualify:
+- "Ashok Leyland 2820 ka dumper body banwana hai."
+- "18 feet trolley ka rate batao."
+- "Accident body repair ka quotation chahiye."
+- "Hydraulic jack repair karwana hai."
+- "New tipper body banane ka price aur delivery time batao."
+
+Examples that SHOULD NOT create a lead:
+- "Hi", "Hello", "Namaste", "Good morning".
+- Casual conversation without a business requirement.
+- Payment confirmation or receipt requests from existing customers.
+- Group messages, status updates and identifiable Meta AI/system conversations.
+- Messages mentioning a vehicle only in an unrelated context.
+
+Start with a deterministic keyword/context rules engine. Keep the classifier modular so an AI classifier can be added later.
+
+If the classifier is uncertain, do not create a lead automatically. Send the event to a configurable review queue.
+
+Do not invent missing customer requirements or vehicle details.
+
+## 5. CRM Lead Creation and Deduplication
+
+Integrate with the existing lead-creation service.
+
+Do not create a separate incompatible lead system.
+
+Processing logic:
+
+1. Validate the incoming capture event.
+2. Normalize the phone number to a consistent international format when available.
+3. Identify the sender and message direction.
+4. Reject groups, unsupported senders and excluded conversation types.
+5. Check message-level idempotency.
+6. Check for an existing CRM customer.
+7. Check for an existing lead associated with that customer or phone number.
+8. Evaluate the business requirement.
+9. Create a new lead only when the eligibility rules are satisfied.
+10. Otherwise, update the existing appropriate record or create a review item.
+11. Record the processing result and audit event.
+
+Suggested lead fields, adapted to the existing schema:
+
+- Customer name, when available.
+- Normalized phone number, when available.
+- Lead source: WhatsApp Web.
+- Original message text.
+- Requirement category.
+- Vehicle brand and model, if stated.
+- Body size and quantity, if stated.
+- Lead status: New or Unqualified.
+- Capture timestamp.
+- Source conversation identifier, if reliably available.
+- Message deduplication identifier.
+- Classification result and confidence, if applicable.
+
+Create database migrations compatible with the actual existing database.
+
+Use database transactions and appropriate unique constraints or idempotency keys to prevent duplicate leads under concurrent processing.
+
+## 6. Secure Backend API
+
+Add a dedicated API route following the existing backend conventions.
+
+Suggested route:
+
+POST /api/integrations/whatsapp-web/messages
+
+The final route may differ if the existing architecture has a better established convention.
+
+Requirements:
+
+- Authenticate the extension using an existing secure authentication mechanism or a dedicated revocable integration credential.
+- Validate the authenticated user and company/tenant permissions.
+- Validate and limit payload sizes.
+- Validate message direction and source type.
+- Apply rate limiting.
+- Use server-side authorization for lead creation.
+- Return structured success, duplicate, rejected and retryable-error responses.
+- Keep integration secrets out of the extension source code and public React bundle.
+- Never expose Meta Cloud API access tokens to the extension.
+- Do not log passwords, authentication tokens, cookies or unnecessary personal message content.
+- Support credential revocation and rotation.
+- Reuse the existing database and lead service.
+
+Do not allow anonymous callers to create leads.
+
+## 7. CRM Settings UI
+
+Add a new section to the existing CRM Settings page:
+
+"WhatsApp Web Lead Capture"
+
+Include:
+
+- Enable/disable capture.
+- Connection status.
+- Extension installation instructions.
+- CRM connection instructions.
+- Automatic capture toggle.
+- Business category configuration.
+- Excluded conversation types.
+- Review-queue configuration.
+- Last sync time.
+- Messages processed.
+- Leads created.
+- Duplicates prevented.
+- Messages ignored.
+- Failed events.
+- Retry and diagnostic controls.
+- Disconnect/revoke integration access.
+
+Follow the existing CRM design system. Make the UI responsive and consistent with existing navigation and permissions.
+
+The CRM website cannot silently install or control a Chrome extension. Provide an explicit installation and connection workflow.
+
+## 8. CRM Lead Module Integration
+
+Add WhatsApp capture metadata to the existing Lead module without disrupting existing lead creation.
+
+Display:
+- Lead source.
+- Original qualifying message.
+- Sender number.
+- Requirement category.
+- Capture timestamp.
+- Capture processing status.
+
+Where supported by the existing CRM, provide a link to the customer's record and a history of associated captured messages.
+
+Do not expose private conversations to staff who lack permission to view the associated customer or lead.
+
+## 9. Reliable Synchronization
+
+Implement:
+- Idempotent message processing.
+- A bounded retry queue.
+- Exponential backoff for transient failures.
+- Retry limits and dead-letter/error visibility.
+- Sync status tracking.
+- Safe handling of browser reloads and extension service-worker restarts.
+- A configurable retention policy for pending events.
+- A manual retry option.
+
+Do not silently discard events when the CRM is offline.
+
+Do not create duplicate leads when an event is retried.
+
+## 10. Privacy and Security
+
+Capture only the configured, authorized WhatsApp Web account and the minimum information needed to process eligible incoming enquiries.
+
+Do not collect passwords, session cookies, hidden account databases or unrelated browsing activity.
+
+Exclude Meta AI conversations, groups, status updates and system notifications from lead creation.
+
+Keep personal conversation data out of unnecessary logs. Provide clear controls to pause capture, disconnect the extension and revoke integration credentials.
+
+Do not attempt to bypass WhatsApp security restrictions.
+
+## 11. Testing Requirements
+
+Create unit and integration tests for:
+
+- Relevant Hindi, Hinglish and English business enquiries.
+- Greetings and irrelevant messages.
+- Existing customer and existing lead matching.
+- Duplicate message delivery.
+- Missing phone numbers.
+- Group chats and Meta AI exclusion.
+- Outgoing message exclusion.
+- Database transaction failures.
+- CRM offline and retry scenarios.
+- Invalid authentication.
+- Unauthorized company or tenant access.
+- Extension reload and reconnect behaviour.
+- Database migration and rollback where supported.
+
+Include test fixtures with fictional customer information only.
+
+Do not claim that WhatsApp Web selectors work until tested against the current interface.
+
+## 12. Development Workflow
+
+Implement in small, verifiable phases:
+
+Phase 1: Repository inspection and implementation plan.
+
+Phase 2: Database migrations and backend API.
+
+Phase 3: Lead eligibility rules, matching and deduplication.
+
+Phase 4: Chrome Extension and WhatsApp Web capture adapter.
+
+Phase 5: CRM Settings UI and integration controls.
+
+Phase 6: Integration tests and security checks.
+
+Phase 7: Packaging, installation documentation and deployment instructions.
+
+After each phase:
+- Run relevant tests.
+- Run TypeScript and lint checks where configured.
+- Report files changed.
+- Report any assumptions.
+- Fix regressions before proceeding.
+
+Do not deploy to production automatically.
+
+Do not change existing production environment variables or database records without explicit approval.
+
+## 13. Final Deliverables
+
+Provide:
+
+1. IMPLEMENTATION_PLAN.md.
+2. Complete Chrome Extension source.
+3. Backend routes, services and validation.
+4. Database migrations.
+5. CRM Settings UI.
+6. Lead module integration.
+7. Unit and integration tests.
+8. Installation guide for Chrome.
+9. Deployment and rollback guide.
+10. Security checklist.
+11. A final report distinguishing implemented, tested and unverified features.
+
+Begin by inspecting the repository. Do not generate a disconnected demo or replace existing CRM functionality. Implement the integration against the actual codebase.

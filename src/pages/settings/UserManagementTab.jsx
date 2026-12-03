@@ -1,20 +1,32 @@
-import { Users, Shield, UserCircle, Clock, Database, UserPlus, X, Eye, EyeOff, CheckCircle, Edit, Trash2, Search, HardDrive } from 'lucide-react';
+import { Users, Shield, UserCircle, Clock, Database, UserPlus, X, Eye, EyeOff, CheckCircle, Edit, Trash2, Search, HardDrive, Building2 } from 'lucide-react';
 import Card from '@/components/ui/Card';
 import Button from '@/components/ui/Button';
 import Modal from '@/components/ui/Modal';
 import ManagePermissionsModal from './ManagePermissionsModal';
 import SettlementAuditModal from './SettlementAuditModal';
 import AdminPasswordModal from '@/components/AdminPasswordModal';
+import BranchManagementTab from './BranchManagementTab';
 import { useAuthStore } from '@/store/authManagementStore';
 import useSettingsStore from '@/store/settingsStore';
 import { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { dbOperations } from '@/lib/db';
 import { broadcastDataChange } from '@/utils/dataSync';
 import { getAllRoles, getRoleConfig } from '@/utils/roleDefinitions';
+import { isApiModeEnabled } from '@/api/client';
+import { isOnline } from '@/utils/networkStatus';
+import {
+  apiCreateManagedUser,
+  apiUpdateManagedUser,
+  apiListManagedUsers,
+} from '@/api/auth';
+import { getAccessForRole, invalidateRoleAccessCache } from '@/utils/roleModuleAccess';
+import { loadRolesFromServerOrLocal } from '@/utils/rolesPermissionsApi';
 
 const UserManagementTab = () => {
   const { user, profile } = useAuthStore();
+  const navigate = useNavigate();
   const { saveUsers, loadUsers, saveRoles, loadRoles, saveUserPermissions, loadUserPermissions, createUserFile, saveUserPageAccess, loadAllUserPageAccess } = useSettingsStore();
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(true); // Password protection on load
   const [isAccessGranted, setIsAccessGranted] = useState(false); // Track if user has verified password
@@ -24,6 +36,7 @@ const UserManagementTab = () => {
   const [isManagePermissionsModalOpen, setIsManagePermissionsModalOpen] = useState(false);
   const [isCacheManagerModalOpen, setIsCacheManagerModalOpen] = useState(false);
   const [isSettlementAuditOpen, setIsSettlementAuditOpen] = useState(false);
+  const [isBranchManagerOpen, setIsBranchManagerOpen] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [allUsers, setAllUsers] = useState([]);
@@ -114,19 +127,26 @@ const UserManagementTab = () => {
   
   const loadRolesAndPermissions = async () => {
     try {
-      // Load roles from role definitions
-      const allRoles = getAllRoles();
-      const rolesData = allRoles.map(roleName => ({
-        id: roleName.toLowerCase().replace(/\s+/g, '-'),
-        name: roleName,
-        ...getRoleConfig(roleName)
-      }));
-      
-      const permissionsData = await dbOperations.getAll('permissions') || [];
+      // Live crm_roles (includes custom roles like Manager) — not static templates only
+      const rolesData = (await loadRolesFromServerOrLocal()) || [];
+      const permissionsData = (await dbOperations.getAll('permissions')) || [];
       setRoles(rolesData);
       setPermissions(permissionsData);
     } catch (error) {
       console.error('Error loading roles and permissions:', error);
+      // Fallback: static role names so Edit User still works offline
+      try {
+        const allRoles = getAllRoles();
+        setRoles(
+          allRoles.map((roleName) => ({
+            id: roleName.toLowerCase().replace(/\s+/g, '-'),
+            name: roleName,
+            ...getRoleConfig(roleName),
+          }))
+        );
+      } catch {
+        /* ignore */
+      }
     }
   };
   
@@ -141,7 +161,18 @@ const UserManagementTab = () => {
     pageAccess: {
       dashboard: true,
       jobs: { enabled: true, subPages: { inspectionStep: true, estimateStep: true, jobSheetStep: true, chalanStep: true, invoiceStep: true } },
-      om: true,
+      om: {
+        enabled: true,
+        subPages: {
+          overall: true,
+          waitingApproval: true,
+          holdForMaterial: true,
+          workInProgress: true,
+          completed: true,
+          parkingStatus: true,
+          incentiveReport: true,
+        },
+      },
       customer: { enabled: true, subPages: { customerDetailsTab: true, customerLedgerTab: true, leadsTab: true } },
       vendors: { enabled: true, subPages: { vendorDetailsTab: true, vendorLedgerTab: true } },
       labour: { enabled: true, subPages: { labourDetailsTab: true, labourLedgerTab: true } },
@@ -150,6 +181,7 @@ const UserManagementTab = () => {
       accounts: { enabled: true, subPages: { purchase: true, voucher: true, otherExpenses: true, invoice: true, challan: true, sellchallan: true, cashReceipt: true, gstledger: true } },
       summary: { enabled: true, subPages: {} },
       dailyTasks: true,
+      approvals: { enabled: true, subPages: { inbox: true, request: true, sent: true, history: true } },
       settings: { enabled: false, subPages: { general: false, myProfile: false, companyMaster: false, rateListMemory: false, userManagement: false, security: false, about: false } }
     }
   });
@@ -168,7 +200,19 @@ const UserManagementTab = () => {
         { key: 'invoiceStep', label: 'Invoice Step' }
       ]
     },
-    { key: 'om', label: 'O & M', subPages: [] },
+    {
+      key: 'om',
+      label: 'O & M',
+      subPages: [
+        { key: 'overall', label: 'Overall' },
+        { key: 'waitingApproval', label: 'Waiting for Customer Approval' },
+        { key: 'holdForMaterial', label: 'Hold for Material' },
+        { key: 'workInProgress', label: 'Work in Progress' },
+        { key: 'completed', label: 'Completed' },
+        { key: 'parkingStatus', label: 'Parking Status' },
+        { key: 'incentiveReport', label: 'Incentive Report (Due / Clear / Reserve)' },
+      ],
+    },
     {
       key: 'customer',
       label: 'Customer', 
@@ -231,6 +275,16 @@ const UserManagementTab = () => {
       subPages: []
     },
     { key: 'dailyTasks', label: 'Daily Tasks', subPages: [] },
+    {
+      key: 'approvals',
+      label: 'Approvals',
+      subPages: [
+        { key: 'inbox', label: 'Admin Inbox' },
+        { key: 'request', label: 'New Request' },
+        { key: 'sent', label: 'Sent' },
+        { key: 'history', label: 'History' },
+      ],
+    },
     { 
       key: 'settings', 
       label: 'Settings', 
@@ -241,6 +295,7 @@ const UserManagementTab = () => {
         { key: 'rateListMemory', label: 'Rate List Memory' },
         { key: 'userManagement', label: 'User Management' },
         { key: 'security', label: 'Security' },
+        { key: 'whatsappExtension', label: 'WhatsApp Extension' },
         { key: 'about', label: 'About' }
       ]
     }
@@ -251,14 +306,30 @@ const UserManagementTab = () => {
     setFormData(prev => ({ ...prev, [name]: value }));
   };
 
-  const handleRoleChange = (e) => {
+  const handleRoleChange = async (e) => {
     const role = e.target.value;
-    
-    // Get page access from role configuration
-    const roleConfig = getRoleConfig(role);
-    const updatedAccess = roleConfig?.pageAccess || formData.pageAccess;
-
-    setFormData(prev => ({ ...prev, role, pageAccess: updatedAccess }));
+    setFormData((prev) => ({ ...prev, role }));
+    try {
+      const allRoles = (await loadRolesFromServerOrLocal()) || [];
+      const selectedRoleObj = allRoles.find((r) => r.name === role);
+      const roleAccess = await getAccessForRole({
+        roleId: selectedRoleObj?.id || null,
+        roleName: role,
+      });
+      setFormData((prev) => ({
+        ...prev,
+        role,
+        pageAccess: roleAccess.pageAccess || prev.pageAccess,
+      }));
+    } catch (err) {
+      console.warn('[UserManagement] role change access sync failed', err);
+      const roleConfig = getRoleConfig(role);
+      setFormData((prev) => ({
+        ...prev,
+        role,
+        pageAccess: roleConfig?.pageAccess || prev.pageAccess,
+      }));
+    }
   };
 
   // Validation removed - users can enter any format
@@ -282,76 +353,114 @@ const UserManagementTab = () => {
     }
 
     try {
-      // Removed uniqueness check - allow duplicate usernames
-
-      // Hash password
-      const encoder = new TextEncoder();
-      const data = encoder.encode(formData.password);
-      const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-      const hashArray = Array.from(new Uint8Array(hashBuffer));
-      const hashedPassword = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-
-      // Generate user ID
-      const userId = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-        const r = Math.random() * 16 | 0;
-        const v = c === 'x' ? r : (r & 0x3 | 0x8);
-        return v.toString(16);
-      });
-
-      const timestamp = new Date().toISOString();
-
-      // Create user (use username for login identifier in email field)
-      await dbOperations.insert('users', {
-        id: userId,
-        email: formData.username, // Username used as login identifier
-        password: hashedPassword,
-        created_at: timestamp
-      });
-
-      // Get role ID from roles table
-      const allRoles = await dbOperations.getAll('roles') || [];
+      // Get role ID from roles (API / local)
+      const allRoles = (await loadRolesFromServerOrLocal()) || [];
       const selectedRoleObj = allRoles.find(r => r.name === formData.role);
       const roleId = selectedRoleObj?.id || null;
 
-      // Get permissions for this role
-      const allPermissions = await dbOperations.getAll('permissions') || [];
-      const rolePermissions = allPermissions.filter(p => p.roleId === roleId);
-      
-      // Organize permissions by resource
-      const permissionsByResource = {};
-      rolePermissions.forEach(perm => {
-        if (!permissionsByResource[perm.resource]) {
-          permissionsByResource[perm.resource] = [];
-        }
-        permissionsByResource[perm.resource].push(perm.action);
+      const roleAccess = await getAccessForRole({
+        roleId,
+        roleName: formData.role,
       });
+      const permissionCodes = roleAccess.permissionCodes || [];
+      const pageAccessFromRole = roleAccess.pageAccess || formData.pageAccess;
 
-      // Create profile with complete user information
-      await dbOperations.insert('profiles', {
-        id: userId,
-        name: formData.name,
-        email: formData.email,
-        username: formData.username,
-        role: formData.role,
-        roleId: roleId,
-        status: formData.status,
-        permissions: permissionsByResource,
-        created_at: timestamp,
-        last_login: null,
-        updated_at: timestamp
-      });
+      const timestamp = new Date().toISOString();
+      let userId;
 
-      // Save page visibility with proper ID
-      await dbOperations.insert('user_page_visibility', {
+      // Web API: create in MySQL with bcrypt (login will work)
+      if (isApiModeEnabled() && isOnline()) {
+        const created = await apiCreateManagedUser({
+          email: formData.email.trim(),
+          username: formData.username.trim(),
+          name: formData.name.trim(),
+          password: formData.password,
+          role: formData.role,
+          roleId,
+          status: formData.status || 'active',
+          permissions: permissionCodes,
+        });
+        userId = created?.user?.id || created?.profile?.id;
+        if (!userId) throw new Error('API did not return user id');
+
+        const localUser = {
+          id: userId,
+          email: formData.email.trim(),
+          username: formData.username.trim(),
+          name: formData.name.trim(),
+          role: formData.role,
+          status: formData.status || 'active',
+          created_at: timestamp,
+          updated_at: timestamp,
+        };
+        await dbOperations.put('users', localUser);
+        await dbOperations.put('profiles', {
+          id: userId,
+          user_id: userId,
+          name: formData.name.trim(),
+          email: formData.email.trim(),
+          username: formData.username.trim(),
+          role: formData.role,
+          roleId,
+          status: formData.status || 'active',
+          permissions: permissionCodes,
+          created_at: timestamp,
+          updated_at: timestamp,
+          last_login: null,
+        });
+      } else {
+        // Legacy local / offline path (SHA-256 — not for production web login)
+        const encoder = new TextEncoder();
+        const data = encoder.encode(formData.password);
+        const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+        const hashArray = Array.from(new Uint8Array(hashBuffer));
+        const hashedPassword = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+
+        userId = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+          const r = Math.random() * 16 | 0;
+          const v = c === 'x' ? r : (r & 0x3 | 0x8);
+          return v.toString(16);
+        });
+
+        await dbOperations.put('users', {
+          id: userId,
+          email: formData.email.trim(),
+          username: formData.username.trim(),
+          password: hashedPassword,
+          name: formData.name.trim(),
+          role: formData.role,
+          status: formData.status || 'active',
+          created_at: timestamp,
+        });
+
+        await dbOperations.put('profiles', {
+          id: userId,
+          user_id: userId,
+          name: formData.name.trim(),
+          email: formData.email.trim(),
+          username: formData.username.trim(),
+          role: formData.role,
+          roleId,
+          status: formData.status,
+          permissions: permissionCodes,
+          created_at: timestamp,
+          last_login: null,
+          updated_at: timestamp,
+        });
+      }
+
+      // Save page visibility with proper ID (from role grants)
+      await dbOperations.put('user_page_visibility', {
         id: 'visibility_' + userId,
         userId: userId,
-        pageAccess: formData.pageAccess,
+        pageAccess: pageAccessFromRole,
         created_at: timestamp,
         updated_at: timestamp
       });
+      invalidateRoleAccessCache();
 
       // Create audit log
-      await dbOperations.insert('audit_logs', {
+      await dbOperations.put('audit_logs', {
         id: 'log_' + Date.now(),
         action: 'USER_CREATED',
         performedBy: user?.id || 'system',
@@ -375,12 +484,11 @@ const UserManagementTab = () => {
         username: formData.username,
         name: formData.name,
         email: formData.email,
-        password: hashedPassword,
         role: formData.role,
         roleId: roleId,
         status: formData.status,
-        permissions: permissionsByResource,
-        pageAccess: formData.pageAccess,
+        permissions: permissionCodes,
+        pageAccess: pageAccessFromRole,
         created_at: timestamp,
         last_login: null,
         updated_at: timestamp
@@ -393,16 +501,20 @@ const UserManagementTab = () => {
       const pageAccessData = {
         userId: userId,
         username: formData.username,
-        pageAccess: formData.pageAccess,
+        pageAccess: pageAccessFromRole,
         created_at: timestamp,
         updated_at: timestamp
       };
       await saveUserPageAccess(pageAccessData);
 
-      toast.success('User created successfully!');
+      toast.success(
+        isApiModeEnabled()
+          ? 'User created — login + modules follow assigned role'
+          : 'User created successfully!'
+      );
       
       // Sync all data to backend files
-      if (window.electron?.fs?.writeFile) {
+      if ((window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
         try {
           const [allUsersUpdated, allProfiles, allVisibility] = await Promise.all([
             dbOperations.getAll('users'),
@@ -444,7 +556,7 @@ const UserManagementTab = () => {
         pageAccess: {
           dashboard: true,
           jobs: { enabled: true, subPages: { inspectionStep: true, estimateStep: true, jobSheetStep: true, chalanStep: true, invoiceStep: true } },
-          om: true,
+          om: { enabled: true, subPages: { overall: true, waitingApproval: true, holdForMaterial: true, workInProgress: true, completed: true, parkingStatus: true, incentiveReport: true } },
           customer: { enabled: true, subPages: { customerDetailsTab: true, customerLedgerTab: true, leadsTab: true } },
           vendors: { enabled: true, subPages: { vendorDetailsTab: true, vendorLedgerTab: true } },
           labour: { enabled: true, subPages: { labourDetailsTab: true, labourLedgerTab: true } },
@@ -453,6 +565,7 @@ const UserManagementTab = () => {
           accounts: { enabled: true, subPages: { purchase: true, voucher: true, otherExpenses: true, invoice: true, challan: true, sellchallan: true, cashReceipt: true, gstledger: true } },
           summary: { enabled: true, subPages: {} },
           dailyTasks: true,
+          approvals: { enabled: true, subPages: { inbox: true, request: true, sent: true, history: true } },
           settings: { enabled: false, subPages: { general: false, myProfile: false, companyMaster: false, rateListMemory: false, userManagement: false, security: false, about: false } }
         }
       });
@@ -478,31 +591,87 @@ const UserManagementTab = () => {
   const loadAllUsers = async () => {
     setLoadingUsers(true);
     try {
-      // Try loading from new backend first
-      const backendResult = await loadUsers();
       let users, profiles, visibilityRecords;
-      
-      if (backendResult.success && backendResult.data && backendResult.data.length > 0) {
-        // Use backend data
-        users = backendResult.data;
-        profiles = await dbOperations.getAll('profiles');
-        visibilityRecords = await dbOperations.getAll('user_page_visibility');
-      } else {
-        // Fallback to IndexedDB
-        users = await dbOperations.getAll('users');
-        profiles = await dbOperations.getAll('profiles');
-        visibilityRecords = await dbOperations.getAll('user_page_visibility');
-        
-        // Sync to new backend
-        await saveUsers(users);
+
+      if (isApiModeEnabled() && isOnline()) {
+        try {
+          users = await apiListManagedUsers();
+          for (const u of users || []) {
+            try {
+              await dbOperations.put('users', {
+                id: u.id,
+                email: u.email,
+                username: u.username,
+                name: u.name,
+                role: u.role,
+                status: u.status,
+                created_at: u.created_at,
+                updated_at: u.updated_at,
+              });
+              await dbOperations.put('profiles', {
+                id: u.id,
+                user_id: u.id,
+                email: u.email,
+                username: u.username,
+                name: u.name,
+                role: u.role,
+                roleId: u.roleId,
+                status: u.status,
+                permissions: u.permissions,
+              });
+            } catch {
+              /* mirror optional */
+            }
+          }
+          try {
+            profiles = await dbOperations.getAll('profiles');
+          } catch (profileErr) {
+            console.warn('[users] profiles load failed', profileErr);
+            profiles = (users || []).map((u) => ({
+              id: u.id,
+              user_id: u.id,
+              name: u.name,
+              email: u.email,
+              username: u.username,
+              role: u.role,
+              roleId: u.roleId,
+              status: u.status,
+              permissions: u.permissions,
+            }));
+          }
+          try {
+            visibilityRecords = await dbOperations.getAll('user_page_visibility');
+          } catch (visErr) {
+            console.warn('[users] page access load failed', visErr);
+            visibilityRecords = [];
+          }
+        } catch (apiErr) {
+          console.warn('[users] API list failed, local fallback', apiErr);
+          users = null;
+        }
+      }
+
+      if (!users) {
+        // Try loading from settings store / IndexedDB
+        const backendResult = await loadUsers();
+        if (backendResult.success && backendResult.data && backendResult.data.length > 0) {
+          users = backendResult.data;
+          profiles = await dbOperations.getAll('profiles');
+          visibilityRecords = await dbOperations.getAll('user_page_visibility');
+        } else {
+          users = await dbOperations.getAll('users');
+          profiles = await dbOperations.getAll('profiles');
+          visibilityRecords = await dbOperations.getAll('user_page_visibility');
+          await saveUsers(users);
+        }
       }
 
       // Filter out Super Admin from regular user management
-      const regularUsers = users.filter(u => u.id !== 'super-admin-sheddy-001' && u.email !== 'Shahidmultaniii');
+      const regularUsers = (users || []).filter(u => u.id !== 'super-admin-sheddy-001' && u.email !== 'Shahidmultaniii');
 
       const usersWithDetails = regularUsers.map(u => {
-        const userProfile = profiles.find(p => p.id === u.id);
-        const visibility = visibilityRecords.find(v => v.userId === u.id);
+        const userProfile = (profiles || []).find(p => p.id === u.id);
+        const visibility = (visibilityRecords || []).find(v => v.userId === u.id);
         return {
           ...u,
           profile: userProfile,
@@ -592,7 +761,7 @@ const UserManagementTab = () => {
       pageAccess: userToEdit.pageAccess || {
         dashboard: true,
         jobs: { enabled: true, subPages: { inspectionStep: true, estimateStep: true, jobSheetStep: true, chalanStep: true, invoiceStep: true } },
-        om: true,
+        om: { enabled: true, subPages: { overall: true, waitingApproval: true, holdForMaterial: true, workInProgress: true, completed: true, parkingStatus: true, incentiveReport: true } },
         customer: { enabled: true, subPages: { customerDetailsTab: true, customerLedgerTab: true, leadsTab: true } },
         vendors: { enabled: true, subPages: { vendorDetailsTab: true, vendorLedgerTab: true } },
         labour: { enabled: true, subPages: { labourDetailsTab: true, labourLedgerTab: true } },
@@ -601,13 +770,14 @@ const UserManagementTab = () => {
         accounts: { enabled: true, subPages: { purchase: true, voucher: true, otherExpenses: true, invoice: true, challan: true, sellchallan: true, cashReceipt: true, gstledger: true } },
         summary: { enabled: true, subPages: {} },
         dailyTasks: true,
+        approvals: { enabled: true, subPages: { inbox: true, request: true, sent: true, history: true } },
         settings: { enabled: false, subPages: { general: false, myProfile: false, companyMaster: false, rateListMemory: false, userManagement: false, security: false, about: false } }
       }
     });
     setIsEditUserModalOpen(true);
   };
 
-  // Update user
+  // Update user — sync roleId + permission codes + pageAccess from selected role
   const handleUpdateUser = async (e) => {
     e.preventDefault();
 
@@ -616,61 +786,81 @@ const UserManagementTab = () => {
     try {
       const timestamp = new Date().toISOString();
 
-      // Update profile
+      const allRoles = (await loadRolesFromServerOrLocal()) || [];
+      const selectedRoleObj = allRoles.find((r) => r.name === formData.role);
+      const roleId = selectedRoleObj?.id || null;
+      const roleAccess = await getAccessForRole({
+        roleId,
+        roleName: formData.role,
+      });
+      const permissionCodes = roleAccess.permissionCodes || [];
+      const pageAccessFromRole = roleAccess.pageAccess || formData.pageAccess;
+
+      // Update profile (local) with role grants
       await dbOperations.update('profiles', selectedUser.id, {
         name: formData.name,
         email: formData.email,
         role: formData.role,
+        roleId,
         status: formData.status,
-        updated_at: timestamp
+        permissions: permissionCodes,
+        updated_at: timestamp,
       });
 
-      // Update page visibility
+      // Update page visibility from role grants (not stale form-only access)
       const visibilityRecords = await dbOperations.getAll('user_page_visibility');
-      const userVisibility = visibilityRecords.find(v => v.userId === selectedUser.id);
-      
+      const userVisibility = visibilityRecords.find((v) => v.userId === selectedUser.id);
+
       if (userVisibility) {
         await dbOperations.update('user_page_visibility', userVisibility.id, {
-          pageAccess: formData.pageAccess,
-          updated_at: timestamp
+          pageAccess: pageAccessFromRole,
+          updated_at: timestamp,
         });
-        
-        // Sync page access to file system
+
         const updatedProfile = await dbOperations.getById('profiles', selectedUser.id);
-        const pageAccessData = {
+        await saveUserPageAccess({
           userId: selectedUser.id,
-          username: updatedProfile.username,
-          pageAccess: formData.pageAccess,
+          username: updatedProfile?.username,
+          pageAccess: pageAccessFromRole,
           created_at: userVisibility.created_at,
-          updated_at: timestamp
-        };
-        await saveUserPageAccess(pageAccessData);
-        
-        // Broadcast data change
-        broadcastDataChange('user_page_visibility', 'updated', { userId: selectedUser.id, pageAccess: formData.pageAccess });
+          updated_at: timestamp,
+        });
+        broadcastDataChange('user_page_visibility', 'updated', {
+          userId: selectedUser.id,
+          pageAccess: pageAccessFromRole,
+        });
       } else {
         await dbOperations.insert('user_page_visibility', {
           id: 'visibility_' + selectedUser.id,
           userId: selectedUser.id,
-          pageAccess: formData.pageAccess,
+          pageAccess: pageAccessFromRole,
           created_at: timestamp,
-          updated_at: timestamp
+          updated_at: timestamp,
         });
-        
-        // Sync new page access to file system
+
         const updatedProfile = await dbOperations.getById('profiles', selectedUser.id);
-        const pageAccessData = {
+        await saveUserPageAccess({
           userId: selectedUser.id,
-          username: updatedProfile.username,
-          pageAccess: formData.pageAccess,
+          username: updatedProfile?.username,
+          pageAccess: pageAccessFromRole,
           created_at: timestamp,
-          updated_at: timestamp
-        };
-        await saveUserPageAccess(pageAccessData);
-        
-        // Broadcast data change
-        broadcastDataChange('user_page_visibility', 'created', { userId: selectedUser.id, pageAccess: formData.pageAccess });
+          updated_at: timestamp,
+        });
+        broadcastDataChange('user_page_visibility', 'created', {
+          userId: selectedUser.id,
+          pageAccess: pageAccessFromRole,
+        });
       }
+
+      const apiPayload = {
+        name: formData.name,
+        email: formData.email,
+        username: formData.username,
+        role: formData.role,
+        roleId,
+        status: formData.status,
+        permissions: permissionCodes,
+      };
 
       // Update password if provided
       if (formData.password && formData.password.length > 0) {
@@ -679,17 +869,26 @@ const UserManagementTab = () => {
           return;
         }
 
-        // Hash new password
-        const encoder = new TextEncoder();
-        const data = encoder.encode(formData.password);
-        const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-        const hashArray = Array.from(new Uint8Array(hashBuffer));
-        const hashedPassword = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-
-        await dbOperations.update('users', selectedUser.id, {
-          password: hashedPassword
-        });
+        if (isApiModeEnabled() && isOnline()) {
+          await apiUpdateManagedUser(selectedUser.id, {
+            ...apiPayload,
+            password: formData.password,
+          });
+        } else {
+          const encoder = new TextEncoder();
+          const data = encoder.encode(formData.password);
+          const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+          const hashArray = Array.from(new Uint8Array(hashBuffer));
+          const hashedPassword = hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
+          await dbOperations.update('users', selectedUser.id, {
+            password: hashedPassword,
+          });
+        }
+      } else if (isApiModeEnabled() && isOnline()) {
+        await apiUpdateManagedUser(selectedUser.id, apiPayload);
       }
+
+      invalidateRoleAccessCache();
 
       // Create audit log
       await dbOperations.insert('audit_logs', {
@@ -701,18 +900,22 @@ const UserManagementTab = () => {
           name: formData.name,
           email: formData.email,
           role: formData.role,
-          status: formData.status
+          roleId,
+          status: formData.status,
+          permissionCount: permissionCodes.length,
         },
-        timestamp: timestamp
+        timestamp,
       });
 
-      toast.success('User updated successfully!');
+      toast.success(
+        `User updated — ${formData.role} permissions applied (${permissionCodes.length} codes)`
+      );
       setIsEditUserModalOpen(false);
       setSelectedUser(null);
       loadAllUsers();
     } catch (error) {
       console.error('Error updating user:', error);
-      toast.error('Failed to update user');
+      toast.error(error?.message || 'Failed to update user');
     }
   };
 
@@ -823,26 +1026,26 @@ const UserManagementTab = () => {
                       <td className="px-4 py-3">
                         <div className="flex items-center">
                           <div className="w-10 h-10 rounded-full bg-brand-red flex items-center justify-center text-white font-bold mr-3">
-                            {u.profile?.name?.charAt(0)?.toUpperCase() || 'U'}
+                            {(u.profile?.name || u.name || 'U').charAt(0).toUpperCase()}
                           </div>
                           <div>
-                            <p className="font-medium dark:text-dark-text">{u.profile?.name || 'Unknown'}</p>
+                            <p className="font-medium dark:text-dark-text">{u.profile?.name || u.name || u.username || 'Unknown'}</p>
                             <p className="text-sm text-gray-500 dark:text-gray-400">{u.profile?.email || u.email}</p>
                           </div>
                         </div>
                       </td>
                       <td className="px-4 py-3">
                         <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-purple-100 text-purple-800 dark:bg-purple-900 dark:text-purple-200">
-                          {u.profile?.role || 'User'}
+                          {u.profile?.role || u.role || 'User'}
                         </span>
                       </td>
                       <td className="px-4 py-3">
                         <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${
-                          u.profile?.status === 'Active' 
+                          String(u.profile?.status || u.status || '').toLowerCase() === 'active'
                             ? 'bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200' 
                             : 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200'
                         }`}>
-                          {u.profile?.status || 'Unknown'}
+                          {u.profile?.status || u.status || 'Unknown'}
                         </span>
                       </td>
                       <td className="px-2 py-1 text-sm text-gray-500 dark:text-gray-400">
@@ -1189,6 +1392,7 @@ const UserManagementTab = () => {
                   pageAccess: {
                     dashboard: true,
                     jobs: { enabled: true, subPages: { inspectionStep: true, estimateStep: true, jobSheetStep: true, chalanStep: true, invoiceStep: true } },
+                    om: { enabled: true, subPages: { overall: true, waitingApproval: true, holdForMaterial: true, workInProgress: true, completed: true, parkingStatus: true, incentiveReport: true } },
                     customer: { enabled: true, subPages: { customerDetailsTab: true, customerLedgerTab: true, leadsTab: true } },
                     vendors: { enabled: true, subPages: { vendorDetailsTab: true, vendorLedgerTab: true } },
                     labour: { enabled: true, subPages: { labourDetailsTab: true, labourLedgerTab: true, labourLedgerView: true } },
@@ -1197,6 +1401,7 @@ const UserManagementTab = () => {
                     accounts: { enabled: true, subPages: { purchase: true, voucher: true, otherExpenses: true, invoice: true, challan: true, sellchallan: true, cashReceipt: true, gstledger: true } },
                     summary: { enabled: true, subPages: { incentiveSummary: true, penaltyCard: true, summaryDashboard: true } },
                     dailyTasks: true,
+                    approvals: { enabled: true, subPages: { inbox: true, request: true, sent: true, history: true } },
                     settings: { enabled: false, subPages: { myProfileTab: false, generalSettingsTab: false, companyMasterTab: false, multiplierSettingsTab: false, rateListMemoryTab: false, userManagementTab: false, securitySettingsTab: false, backupSettingsTab: false, auditLogsTab: false, aboutTab: false } }
                   }
                 });
@@ -1320,10 +1525,36 @@ const UserManagementTab = () => {
                 <Clock className="w-4 h-4 mr-2" />
                 Audit Logs
               </Button>
+              <Button
+                onClick={() => {
+                  setIsBranchManagerOpen(true);
+                }}
+                className="bg-indigo-600 hover:bg-indigo-700 text-white px-6 py-2.5 rounded-lg font-medium shadow-md"
+              >
+                <Building2 className="w-4 h-4 mr-2" />
+                Branch Management
+              </Button>
+              <Button
+                onClick={() => navigate('/settings?tab=branches')}
+                variant="secondary"
+                className="px-4 py-2.5 rounded-lg font-medium"
+                title="Open as Settings tab"
+              >
+                Open as Page
+              </Button>
             </div>
           </div>
         </div>
       </Card>
+
+      <Modal
+        isOpen={isBranchManagerOpen}
+        onClose={() => setIsBranchManagerOpen(false)}
+        title="Branch Management"
+        size="2xl"
+      >
+        <BranchManagementTab />
+      </Modal>
 
       {/* System Information */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">

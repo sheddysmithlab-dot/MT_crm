@@ -5,6 +5,7 @@
  */
 
 import pathConfig from './pathConfig.js';
+import { LEGACY_C_DRIVE_SYNC_ENABLED } from '@/utils/disableLegacyCDriveSync';
 
 class WindowsInstallationManager {
   constructor() {
@@ -376,7 +377,8 @@ class WindowsInstallationManager {
    */
   async createFolder(folderName) {
     if (!window.electron?.ensureDirectory) {
-      throw new Error('Electron directory API not available');
+      console.warn('⚠️ createFolder skipped — Electron not available');
+      return;
     }
 
     const folderPath = `${this.baseInstallPath}/${folderName}`;
@@ -388,8 +390,9 @@ class WindowsInstallationManager {
    * Create a base folder file
    */
   async createBaseFile(fileConfig) {
-    if (!window.electron?.fs?.writeFile) {
-      throw new Error('Electron FS API not available');
+    if (!(window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
+      console.warn('⚠️ createBaseFile skipped — Electron not available');
+      return;
     }
 
     const filePath = `${this.baseInstallPath}/${fileConfig.file}`;
@@ -409,8 +412,9 @@ class WindowsInstallationManager {
    * Create a module-specific file
    */
   async createModuleFile(moduleName, fileConfig) {
-    if (!window.electron?.fs?.writeFile) {
-      throw new Error('Electron FS API not available');
+    if (!(window.__MALWA_LEGACY_CDRIVE_SYNC__ && window.electron?.fs?.writeFile)) {
+      console.warn('⚠️ createModuleFile skipped — Electron not available');
+      return;
     }
 
     const filePath = `${this.baseInstallPath}/${moduleName}/${fileConfig.file}`;
@@ -593,6 +597,14 @@ class WindowsInstallationManager {
    * Ensure installation is complete - main method called by unified managers
    */
   async ensureInstallationComplete() {
+    if (!LEGACY_C_DRIVE_SYNC_ENABLED) {
+      this.installedStructure = {
+        status: 'complete',
+        mode: 'c-drive-sync-disabled',
+        completedAt: new Date().toISOString(),
+      };
+      return { success: true, status: 'skipped', message: 'C:/malwa-crm sync is disabled' };
+    }
     try {
       console.log('🔄 [INSTALLATION] Ensuring installation is complete...');
       

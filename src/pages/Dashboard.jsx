@@ -1,7 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { useLiveQuery } from 'dexie-react-hooks';
 import {
   Activity,
   ClipboardCheck,
@@ -14,6 +13,7 @@ import {
   Receipt,
   RefreshCw,
   Search,
+  Sparkles,
   Store,
   Truck,
   UserPlus,
@@ -21,10 +21,16 @@ import {
   Wrench,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { db } from '@/db/dexie';
+import { useLiveQuery } from '@/hooks/useLiveQuery';
+import { dbOperations } from '@/lib/db';
 import Modal from '@/components/ui/Modal';
 import Button from '@/components/ui/Button';
 import useCustomerStore from '@/store/customerStore';
+import useSettingsStore from '@/store/settingsStore';
+import MobileHome from '@/pages/mobile/MobileHome';
+import { getDashboardSummary } from '@/api/resources';
+import { isFullLocalReady } from '@/utils/apiDbBridge';
+import { isApiModeEnabled } from '@/api/client';
 
 const now = new Date();
 const currentYear = now.getFullYear();
@@ -243,25 +249,28 @@ const RelationTile = ({ bucket, value, total }) => {
 const Dashboard = () => {
   const navigate = useNavigate();
   const { addLead } = useCustomerStore();
+  const selectedTheme = useSettingsStore((s) => s.generalSettings?.selectedTheme || 'theme2');
+  const isBlackGlass = selectedTheme === 'theme5';
   const [leadModalOpen, setLeadModalOpen] = useState(false);
   const [rangeMode, setRangeMode] = useState('month');
   const [selectedMonth, setSelectedMonth] = useState(currentMonth);
   const [selectedYear, setSelectedYear] = useState(String(currentYear));
   const [selectedWeek, setSelectedWeek] = useState(getISOWeekInputValue());
   const [refreshKey, setRefreshKey] = useState(0);
+  const [apiSummary, setApiSummary] = useState(null);
 
-  const liveData = useLiveQuery(async () => {
+  const { data: liveData = {} } = useLiveQuery(async () => {
     const entries = await Promise.all(
       dashboardTables.map(async (table) => {
         try {
-          return [table, await db.table(table).toArray()];
+          return [table, await dbOperations.getAll(table)];
         } catch {
           return [table, []];
         }
       })
     );
     return Object.fromEntries(entries);
-  }, [refreshKey]) || {};
+  }, [refreshKey], {});
 
   const range = useMemo(() => {
     if (rangeMode === 'year') {
@@ -281,6 +290,25 @@ const Dashboard = () => {
     };
   }, [rangeMode, selectedMonth, selectedYear, selectedWeek]);
 
+  // Cold-start: fetch server aggregate while Dexie hydrate is incomplete (additive)
+  useEffect(() => {
+    if (!isApiModeEnabled() || isFullLocalReady()) {
+      setApiSummary(null);
+      return undefined;
+    }
+    let cancelled = false;
+    getDashboardSummary({ from: range.start, to: range.end })
+      .then((data) => {
+        if (!cancelled && data?.success) setApiSummary(data);
+      })
+      .catch(() => {
+        if (!cancelled) setApiSummary(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [range.start, range.end, refreshKey]);
+
   const dashboard = useMemo(() => {
     const customers = liveData.customers || [];
     const customerLedger = liveData.customer_ledger_entries || [];
@@ -292,13 +320,31 @@ const Dashboard = () => {
     const invoices = (liveData.invoices || []).filter((row) => inDateRange(row, ['invoice_date', 'date', 'created_at'], range));
 
     const uniqueChallanIds = new Set([...sellChallans, ...jobChallans].map((row) => row.id || `${row.vehicle_no}-${row.date}-${row.challan_no}`));
-    const jobCounts = {
+    let jobCounts = {
       inspections: inspections.length,
       estimates: estimates.length,
       jobsheets: jobsheets.length,
       challans: uniqueChallanIds.size,
       invoices: invoices.length,
     };
+
+    // Prefer API range counts only when local tables are still empty (cold cache)
+    const localEmpty =
+      !isFullLocalReady() &&
+      inspections.length === 0 &&
+      estimates.length === 0 &&
+      jobsheets.length === 0 &&
+      invoices.length === 0;
+    if (localEmpty && apiSummary?.range_counts) {
+      jobCounts = {
+        inspections: apiSummary.range_counts.inspections || 0,
+        estimates: apiSummary.range_counts.estimates || 0,
+        jobsheets: apiSummary.range_counts.jobsheets || 0,
+        challans: apiSummary.range_counts.challans || 0,
+        invoices: apiSummary.range_counts.invoices || 0,
+      };
+    }
+
     const totalJobs = Object.values(jobCounts).reduce((sum, count) => sum + count, 0);
 
     const realCustomers = customers.filter((customer) => customer.type === 'customer' || !customer.type);
@@ -334,7 +380,7 @@ const Dashboard = () => {
       totalSales,
       totalReceipts,
     };
-  }, [liveData, range]);
+  }, [liveData, range, apiSummary]);
 
   const handleSaveLead = async (leadData) => {
     await addLead(leadData);
@@ -345,12 +391,14 @@ const Dashboard = () => {
     { label: 'Inspection', value: dashboard.jobCounts.inspections, icon: ClipboardCheck, accent: 'from-blue-600 to-cyan-500', path: '/jobs?step=inspection' },
     { label: 'Estimate', value: dashboard.jobCounts.estimates, icon: FileText, accent: 'from-indigo-600 to-blue-500', path: '/jobs?step=estimate' },
     { label: 'Job Sheet', value: dashboard.jobCounts.jobsheets, icon: Wrench, accent: 'from-violet-600 to-purple-500', path: '/jobs?step=jobsheet' },
-    { label: 'Challan', value: dashboard.jobCounts.challans, icon: Truck, accent: 'from-rose-600 to-orange-500', path: '/jobs?step=challan' },
+    { label: 'Challan', value: dashboard.jobCounts.challans, icon: Truck, accent: 'from-rose-600 to-orange-500', path: '/jobs?step=chalan' },
     { label: 'Invoice', value: dashboard.jobCounts.invoices, icon: Receipt, accent: 'from-emerald-600 to-green-500', path: '/jobs?step=invoice' },
   ];
 
   return (
-    <div className="min-h-screen bg-gray-50 px-4 py-5 dark:bg-dark-background sm:px-6">
+    <>
+      <MobileHome />
+      <div className="hidden md:block min-h-screen bg-gray-50 px-4 py-5 dark:bg-dark-background sm:px-6">
       <Modal isOpen={leadModalOpen} onClose={() => setLeadModalOpen(false)} title="Add New Lead" size="lg">
         <LeadForm onSave={handleSaveLead} onCancel={() => setLeadModalOpen(false)} />
       </Modal>
@@ -369,6 +417,42 @@ const Dashboard = () => {
             <PlusCircle className="h-9 w-9" />
           </span>
         </button>
+
+        {isBlackGlass && (
+          <section className="si-glass si-glow-border rounded-2xl p-4">
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+              <div className="flex items-start gap-3">
+                <span className="inline-flex h-11 w-11 items-center justify-center rounded-xl bg-yellow-400/15 text-yellow-300 ring-1 ring-yellow-400/40">
+                  <Sparkles className="h-5 w-5" />
+                </span>
+                <div>
+                  <p className="text-xs font-bold uppercase tracking-wider text-cyan-300">Powered by Malwa AI</p>
+                  <h2 className="mt-0.5 text-lg font-black text-white">Super Intelligence · Black Glass</h2>
+                  <p className="mt-1 text-sm text-slate-300">
+                    Live overview active for {range.label}. Hot leads, open jobs, and pipeline signals are ready —
+                    use New Lead or jump into Jobs to act fast.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => navigate('/customer?tab=leads')}
+                  className="rounded-xl border border-cyan-400/40 bg-cyan-400/10 px-3 py-2 text-sm font-bold text-cyan-200 hover:bg-cyan-400/20"
+                >
+                  View leads
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigate('/jobs')}
+                  className="rounded-xl border border-yellow-400/40 bg-yellow-400/10 px-3 py-2 text-sm font-bold text-yellow-200 hover:bg-yellow-400/20"
+                >
+                  Open jobs
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
 
         <section className="rounded-lg border border-gray-200 bg-white p-4 shadow-sm dark:border-gray-700 dark:bg-dark-card">
           <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
@@ -500,6 +584,7 @@ const Dashboard = () => {
 
       </div>
     </div>
+    </>
   );
 };
 

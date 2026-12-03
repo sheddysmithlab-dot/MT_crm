@@ -1,8 +1,8 @@
 import { useMemo, useState, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import useCustomerStore from '@/store/customerStore';
-import { useLiveQuery } from 'dexie-react-hooks';
-import { db } from '@/db/dexie';
+import { useLiveQuery } from '@/hooks/useLiveQuery';
+import { dbOperations } from '@/lib/db';
 import Button from '@/components/ui/Button';
 import Modal from '@/components/ui/Modal';
 import ConfirmModal from '@/components/ui/ConfirmModal';
@@ -284,15 +284,15 @@ const CustomerDetailsTab = () => {
     const [isEditMode, setIsEditMode] = useState(false);
 
     // Fetch all ledger entries
-    const ledgerEntries = useLiveQuery(
-        () => db.customer_ledger_entries.toArray(),
+    const { data: ledgerEntries = [] } = useLiveQuery(
+        () => dbOperations.getAll('customer_ledger_entries'),
         []
-    ) || [];
+    );
 
-    const inspections = useLiveQuery(
-        () => db.inspections.toArray(),
+    const { data: inspections = [] } = useLiveQuery(
+        () => dbOperations.getAll('inspections'),
         []
-    ) || [];
+    );
 
     const customerMetrics = useMemo(() => {
         const currentYear = new Date().getFullYear();
